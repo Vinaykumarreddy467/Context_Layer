@@ -1,41 +1,41 @@
-"""Test semantic search + graph lineage (data layer)."""
-import asyncio
-import sys
-from pathlib import Path
-
-sys.stdout.reconfigure(encoding="utf-8")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+"""Semantic search and graph lineage through the data layer."""
+import pytest
 
 import context_layer as cl
 
+pytestmark = pytest.mark.integration
 
-async def main():
+SLUG = "semantic-demo"
+
+
+async def test_semantic_search_and_lineage():
     h1 = await cl.create_handoff(
-        "semantic-demo", "main",
+        SLUG, "main",
         [{"text": "Use JWT", "rationale": "Stateless"}],
         ["Add refresh rotation"],
-        "We decided to use JWT tokens for authentication because they are stateless and work across services. The login endpoint needs rate limiting.",
+        "We decided to use JWT tokens for authentication because they are stateless "
+        "and work across services. The login endpoint needs rate limiting.",
     )
-    print("1. created:", h1["id"])
-
     h2 = await cl.create_handoff(
-        "semantic-demo", "main",
+        SLUG, "main",
         [{"text": "Added refresh", "rationale": "Closes theft window"}],
         ["Deploy to staging"],
-        "Continued: implemented refresh token rotation to close the token theft window. Next is deploying to staging.",
+        "Continued: implemented refresh token rotation to close the token theft "
+        "window. Next is deploying to staging.",
         continues_from_id=str(h1["id"]),
     )
-    print("2. created chained:", h2["id"])
 
-    res = await cl.semantic_search_handoffs("how do we handle login security and session tokens?")
-    print("3. semantic hits:", [(r["task_slug"], round(r["relevance"], 3)) for r in res])
+    hits = await cl.semantic_search_handoffs(
+        "how do we handle login security and session tokens?")
+    hit_ids = {str(hit["id"]) for hit in hits}
+    assert {str(h1["id"]), str(h2["id"])} & hit_ids
+    relevances = [hit["relevance"] for hit in hits]
+    assert relevances == sorted(relevances, reverse=True)
 
-    lin = await cl.get_handoff_lineage(str(h2["id"]))
-    print("4. lineage backward:", [str(x["id"]) for x in lin["continues_from"]])
-    print("5. lineage forward:", [str(x["id"]) for x in lin["continued_by"]])
+    lineage = await cl.get_handoff_lineage(str(h2["id"]))
+    assert [str(x["id"]) for x in lineage["continues_from"]] == [str(h1["id"])]
+    parent = await cl.get_handoff_lineage(str(h1["id"]))
+    assert [str(x["id"]) for x in parent["continued_by"]] == [str(h2["id"])]
 
-    await cl.close_handoff(str(h2["id"]))
-    print("6. closed. ALL OK")
-
-
-asyncio.run(main())
+    closed = await cl.close_handoff(str(h2["id"]))
+    assert closed["status"] == "closed"

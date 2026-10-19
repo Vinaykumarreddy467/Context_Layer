@@ -31,3 +31,15 @@ include = ["context_layer*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+    "integration: needs a running SurrealDB; uses a throwaway database (see tests/conftest.py)",
+]
+
+[tool.ruff]
+target-version = "py312"
+extend-exclude = ["graphify-out", "Screenshots", "data"]
+
+[tool.ruff.lint]
+# Minimal starting set: syntax errors and pyflakes. Widen once it stays clean.
+select = ["E9", "F"]

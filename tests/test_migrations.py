@@ -1,43 +1,45 @@
-"""Test migration system."""
-import asyncio
+"""The migration runner applies every migration once to the throwaway database."""
+import re
+import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pytest
 
 import context_layer as cl
 
+pytestmark = pytest.mark.integration
 
-async def main():
+ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_VERSIONS = sorted(
+    int(re.match(r"(\d{4})_", mf.name).group(1))
+    for mf in (ROOT / "sql" / "migrations").glob("*.surql")
+)
+
+
+async def _applied_versions() -> list[int]:
     db = await cl._connect()
     try:
-        # Ensure schema_version table exists
-        await db.query("""
-            DEFINE TABLE IF NOT EXISTS schema_version SCHEMAFULL;
-            DEFINE FIELD IF NOT EXISTS version ON schema_version TYPE int;
-            DEFINE FIELD IF NOT EXISTS applied_at ON schema_version TYPE datetime DEFAULT time::now();
-            DEFINE FIELD IF NOT EXISTS description ON schema_version TYPE string;
-            DEFINE INDEX IF NOT EXISTS version_idx ON schema_version FIELDS version UNIQUE;
-        """)
-
-        # Check applied migrations
-        result = await db.query("SELECT version, description FROM schema_version ORDER BY version;")
-        rows = result[0] if result else []
-        print("Applied migrations:")
-        for r in rows:
-            print(f"  {r['version']:04d}: {r['description']}")
-
-        # Verify handoff table exists
-        result = await db.query("INFO FOR TABLE handoff;")
-        print("\nHandoff table exists:", bool(result))
-
-        # Verify continues_from table exists
-        result = await db.query("INFO FOR TABLE continues_from;")
-        print("Continues_from table exists:", bool(result))
-
-        print("\nMIGRATION TEST PASSED")
+        result = await db.query("SELECT version FROM schema_version;")
     finally:
         await db.close()
+    return sorted(row["version"] for row in result[0])
 
 
-asyncio.run(main())
+async def test_all_migrations_recorded():
+    assert await _applied_versions() == EXPECTED_VERSIONS
+    db = await cl._connect()
+    try:
+        info = await db.query("INFO FOR DB;")
+    finally:
+        await db.close()
+    assert {"handoff", "continues_from", "schema_version"} <= set(info[0]["tables"])
+
+
+async def test_rerun_is_idempotent():
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run_migrations.py")],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert await _applied_versions() == EXPECTED_VERSIONS

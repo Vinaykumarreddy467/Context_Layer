@@ -96,7 +96,7 @@ def main() -> int:
         print(resolve_task_slug(cwd))
         return 0
     print(
-        f"usage: python -m context_layer.project_identity init [task-slug] | resolve [cwd]",
+        "usage: python -m context_layer.project_identity init [task-slug] | resolve [cwd]",
         file=sys.stderr,
     )
     return 1

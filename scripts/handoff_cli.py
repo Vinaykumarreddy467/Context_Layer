@@ -236,7 +236,6 @@ def _consolidate_local(handoffs: list) -> dict:
     """Heuristic consolidation without LLM: merge by exact text match, keep latest."""
     seen_decisions = {}
     seen_steps = set()
-    superseded = []
 
     for h in handoffs:
         for d in h.get("decisions", []):
@@ -266,7 +265,7 @@ async def _check(args) -> dict:
     try:
         db = await cl._connect()
         try:
-            result = await db.query("INFO FOR TABLE handoff;")
+            await db.query("INFO FOR TABLE handoff;")
             report["db"] = "ok"
         finally:
             await db.close()
@@ -276,7 +275,7 @@ async def _check(args) -> dict:
     # 2. Embedder loads (sync fallback path, same model)
     try:
         from context_layer.core import _embed, _get_embedder
-        emb = _get_embedder()
+        _get_embedder()
         vec = _embed("lifecycle check")
         report["embedder"] = f"ok (dim={len(vec)})"
     except Exception as e:

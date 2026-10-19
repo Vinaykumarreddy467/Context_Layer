@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python 3.12
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      SURREAL_VERSION: v3.2.1
+      # Throwaway in-memory database; these credentials exist only in CI.
+      SURREAL_URL: ws://127.0.0.1:8010
+      SURREAL_NS: ci
+      SURREAL_DB: context_layer_ci_test
+      SURREAL_USER: root
+      SURREAL_PASS: ci-only-password
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Ruff
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest -m "not integration"
+
+      - name: Cache FastEmbed model
+        uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-bge-small-en-v1.5-${{ runner.os }}
+
+      - name: Install SurrealDB (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/surreal"
+          curl -sSfL "https://github.com/surrealdb/surrealdb/releases/download/${SURREAL_VERSION}/surreal-${SURREAL_VERSION}.linux-amd64.tgz" \
+            | tar -xz -C "$RUNNER_TEMP/surreal"
+          sudo install -m 755 "$(find "$RUNNER_TEMP/surreal" -type f -name surreal | head -n 1)" /usr/local/bin/surreal
+          surreal version
+
+      - name: Install SurrealDB (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "surreal"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $url = "https://github.com/surrealdb/surrealdb/releases/download/$env:SURREAL_VERSION/surreal-$env:SURREAL_VERSION.windows-amd64.exe"
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir "surreal.exe")
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & (Join-Path $dir "surreal.exe") version
+
+      - name: Start SurrealDB (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          nohup surreal start --username "$SURREAL_USER" --password "$SURREAL_PASS" \
+            --bind 127.0.0.1:8010 memory > "$RUNNER_TEMP/surreal.log" 2>&1 &
+
+      - name: Start SurrealDB (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process -FilePath surreal -NoNewWindow `
+            -ArgumentList "start", "--username", $env:SURREAL_USER, "--password", $env:SURREAL_PASS, "--bind", "127.0.0.1:8010", "memory" `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "surreal.log") `
+            -RedirectStandardError (Join-Path $env:RUNNER_TEMP "surreal-err.log")
+
+      - name: Wait for SurrealDB
+        shell: bash
+        run: |
+          for _ in $(seq 1 30); do
+            surreal is-ready --endpoint http://127.0.0.1:8010 && exit 0
+            sleep 1
+          done
+          echo "SurrealDB did not become ready"
+          exit 1
+
+      - name: Integration tests
+        run: pytest -m integration
+
+      - name: SurrealDB log
+        if: failure()
+        shell: bash
+        run: cat "$RUNNER_TEMP"/surreal*.log || true

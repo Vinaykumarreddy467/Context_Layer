@@ -10,30 +10,16 @@ Focused reliability tests for Context Layer:
    JSON body return 400 with the stable {"error": {"code", "message"}}
    shape; creating a handoff without git_branch works end to end.
 
-Requires a running SurrealDB (default ws://127.0.0.1:8010) and .env.
-
-Run:  python tests/test_reliability.py
+Runs against the throwaway database from conftest.py.
 """
-import asyncio
-import json
-import os
-import socket
-import subprocess
-import sys
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+import pytest
 
-# Set before importing context_layer so the API key is active for the
-# whole test (the spawned server inherits this env too).
-os.environ["CONTEXT_LAYER_API_KEY"] = "test-key-123"
+import context_layer as cl
+from context_layer.core import _embed_async
 
-import context_layer as cl  # noqa: E402
-from context_layer.core import _embed_async  # noqa: E402
+pytestmark = pytest.mark.integration
 
 SLUG = f"reliability-{int(time.time())}"
 SLUG2 = f"{SLUG}-b"
@@ -102,7 +88,6 @@ async def test_duplicate_guard() -> None:
     ctx = await cl.assemble_context(SLUG, max_tokens=4000)
     assert ctx["total_tokens"] > 0, "historic record must assemble into context"
 
-    print("PASS: duplicate guard (content_hash) + historic records")
 
 
 async def test_lineage_safety() -> None:
@@ -122,123 +107,53 @@ async def test_lineage_safety() -> None:
 
     # (b) invalid continues_from_id -> clear error
     before = await cl.get_latest_handoff(SLUG)
-    try:
+    with pytest.raises(ValueError, match="continues_from_id not found"):
         await cl.create_handoff(
             task_slug=SLUG, decisions=[], next_steps=[],
             raw_content="lineage orphan content",
             continues_from_id="handoff:doesnotexist",
         )
-        raise AssertionError("expected ValueError for invalid continues_from_id")
-    except ValueError as exc:
-        assert "continues_from_id not found" in str(exc), exc
 
     # (c) no orphan handoff left behind
     after = await cl.get_latest_handoff(SLUG)
     assert str(before["id"]) == str(after["id"]), \
         "failed create must not leave an orphan handoff"
 
-    print("PASS: lineage safety (transaction, no orphans)")
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def test_api_validation(api_server) -> None:
+    request = api_server.request
 
+    # invalid limit -> 400 invalid_limit
+    for bad in ("0", "101", "abc"):
+        status, body = request("GET", f"/search?q=test&limit={bad}")
+        assert status == 400 and body["error"]["code"] == "invalid_limit", body
 
-def _request(port: int, method: str, path: str, body=None, key="test-key-123"):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {key}"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read())
+    # invalid max_tokens -> 400 invalid_max_tokens
+    for bad in ("100", "99999", "abc"):
+        status, body = request("GET", f"/context/{SLUG}?max_tokens={bad}")
+        assert status == 400 and body["error"]["code"] == "invalid_max_tokens", body
 
+    # invalid task_slug -> 400 invalid_task_slug
+    status, body = request("GET", "/context/-bad")
+    assert status == 400 and body["error"]["code"] == "invalid_task_slug", body
+    status, body = request("POST", "/handoffs", {"task_slug": "bad slug!"})
+    assert status == 400 and body["error"]["code"] == "invalid_task_slug", body
 
-def test_api_validation() -> None:
-    port = _free_port()
-    server = subprocess.Popen(
-        [sys.executable, str(ROOT / "scripts" / "api_server.py"),
-         "--host", "127.0.0.1", "--port", str(port)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    try:
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            try:
-                status, _ = _request(port, "GET", "/health")
-                if status == 200:
-                    break
-            except Exception:
-                time.sleep(1)
-        else:
-            raise TimeoutError("API server did not become ready")
+    # invalid JSON body -> 400 invalid_json
+    status, body = request("POST", "/handoffs", raw=b"{not json")
+    assert status == 400 and body["error"]["code"] == "invalid_json", body
 
-        # invalid limit -> 400 invalid_limit
-        for bad in ("0", "101", "abc"):
-            status, body = _request(port, "GET", f"/search?q=test&limit={bad}")
-            assert status == 400 and body["error"]["code"] == "invalid_limit", body
-
-        # invalid max_tokens -> 400 invalid_max_tokens
-        for bad in ("100", "99999", "abc"):
-            status, body = _request(port, "GET", f"/context/{SLUG}?max_tokens={bad}")
-            assert status == 400 and body["error"]["code"] == "invalid_max_tokens", body
-
-        # invalid task_slug -> 400 invalid_task_slug
-        status, body = _request(port, "GET", "/context/-bad")
-        assert status == 400 and body["error"]["code"] == "invalid_task_slug", body
-        status, body = _request(port, "POST", "/handoffs", {"task_slug": "bad slug!"})
-        assert status == 400 and body["error"]["code"] == "invalid_task_slug", body
-
-        # invalid JSON body -> 400 invalid_json
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/handoffs", method="POST",
-            data=b"{not json",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer test-key-123"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                status, body = resp.status, json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            status, body = e.code, json.loads(e.read())
-        assert status == 400 and body["error"]["code"] == "invalid_json", body
-
-        # optional git_branch: create / resume / assemble all work
-        status, handoff = _request(port, "POST", "/handoffs", {
-            "task_slug": SLUG,
-            "decisions": [{"text": "d", "rationale": "r"}],
-            "next_steps": ["n"],
-            "raw_content": "api optional git_branch content",
-        })
-        assert status == 201, handoff
-        assert handoff.get("git_branch") is None, handoff
-        status, context = _request(port, "GET", f"/context/{SLUG}?max_tokens=2000")
-        assert status == 200 and "sections" in context, context
-        status, capsule = _request(port, "GET", f"/capsule/{SLUG}")
-        assert status == 200 and SLUG in capsule["capsule"], capsule
-
-        print("PASS: API validation + optional git_branch")
-    finally:
-        server.terminate()
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
-
-
-def main() -> None:
-    asyncio.run(test_duplicate_guard())
-    asyncio.run(test_lineage_safety())
-    test_api_validation()
-    asyncio.run(_wipe())
-    print("RELIABILITY TESTS PASSED")
-
-
-if __name__ == "__main__":
-    main()
+    # optional git_branch: create / resume / assemble all work
+    status, handoff = request("POST", "/handoffs", {
+        "task_slug": SLUG,
+        "decisions": [{"text": "d", "rationale": "r"}],
+        "next_steps": ["n"],
+        "raw_content": "api optional git_branch content",
+    })
+    assert status == 201, handoff
+    assert handoff.get("git_branch") is None, handoff
+    status, context = request("GET", f"/context/{SLUG}?max_tokens=2000")
+    assert status == 200 and "sections" in context, context
+    status, capsule = request("GET", f"/capsule/{SLUG}")
+    assert status == 200 and SLUG in capsule["capsule"], capsule

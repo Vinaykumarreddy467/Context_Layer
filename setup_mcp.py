@@ -27,7 +27,6 @@ import json
 import os
 import platform
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -131,7 +130,7 @@ def write_vscode(project_root: Path, server: dict):
         "cwd": server["cwd"], "env": server["env"],
     }
     target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"  [OK] .vscode/mcp.json")
+    print("  [OK] .vscode/mcp.json")
 
 
 def write_cursor(project_root: Path, server: dict):
@@ -147,7 +146,7 @@ def write_cursor(project_root: Path, server: dict):
         "cwd": server["cwd"], "env": server["env"],
     }
     target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"  [OK] .cursor/mcp.json")
+    print("  [OK] .cursor/mcp.json")
 
 
 def write_opencode(project_root: Path, server: dict):
@@ -258,7 +257,7 @@ def write_copilot_hooks(project_root: Path):
     else:
         data["hooks"]["userPromptSubmitted"].append(checkpoint)
     target.write_text(json.dumps(data, indent=2) + "\n")
-    print(f"  [OK] copilot-hooks.json (merged)")
+    print("  [OK] copilot-hooks.json (merged)")
 
 
 def _normalize_cmd(cmd: str) -> str:
@@ -291,8 +290,8 @@ def _merge_hook_py_hooks(data: dict, command: str, events) -> None:
         hooks[event] = groups
         # Check if a Context Layer hook already exists for this event
         has_context_layer = any(
-            _normalize_cmd(str(group.get("hooks", [{}])[0].get("command", ""))) == normalized_command
-            for group in groups
+            _normalize_cmd(str(hook.get("command", ""))) == normalized_command
+            for group in groups for hook in group.get("hooks", [])
         )
         if has_context_layer:
             continue
@@ -353,7 +352,7 @@ def deploy_hooks_and_plugin(project_root: Path, platforms: dict):
             .replace("__CONTEXT_LAYER_PYTHON__", venv_python))
     if not dst.exists() or dst.read_text() != text:
         dst.write_text(text)
-        print(f"  [OK] .opencode/plugins/context-layer.ts")
+        print("  [OK] .opencode/plugins/context-layer.ts")
 
 
 def ensure_identity(project_root: Path, slug: str):

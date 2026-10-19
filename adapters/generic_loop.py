@@ -10,8 +10,6 @@ framework-agnostic -- this file just shows the wiring pattern for three
 common cases. Copy whichever block matches your framework.
 """
 
-import asyncio
-
 from context_layer.trigger import HandoffTrigger
 
 

@@ -1,11 +1,12 @@
-import asyncio
-import sys
-from pathlib import Path
+"""Create a handoff, then resume it through the data layer."""
+import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import context_layer as cl
 
-async def test():
+pytestmark = pytest.mark.integration
+
+
+async def test_create_then_resume():
     handoff = await cl.create_handoff(
         task_slug="test-task",
         git_branch="main",
@@ -13,9 +14,14 @@ async def test():
         next_steps=["Confirm this works"],
         raw_content="First test handoff.",
     )
-    print("Created:", handoff)
+    assert handoff["status"] == "open"
+    assert handoff["task_slug"] == "test-task"
 
     resumed = await cl.resume_handoff("test-task")
-    print("Resumed:", resumed)
+    assert str(resumed["id"]) == str(handoff["id"])
+    assert resumed["status"] == "resumed"
+    assert resumed["next_steps"] == ["Confirm this works"]
 
-asyncio.run(test())
+
+async def test_resume_unknown_task_returns_none():
+    assert await cl.resume_handoff("no-such-task") is None
