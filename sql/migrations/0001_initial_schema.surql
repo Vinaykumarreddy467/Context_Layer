@@ -2,7 +2,7 @@
 -- Migration 0001: Initial Context Layer Schema
 -- ============================================================
 
-USE NS dev DB context_layer;
+-- The runner selects the namespace/database from SURREAL_NS / SURREAL_DB.
 
 -- Schema version tracking table
 DEFINE TABLE IF NOT EXISTS schema_version SCHEMAFULL;

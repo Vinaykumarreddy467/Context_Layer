@@ -16,7 +16,8 @@
 //   CONTEXT_LAYER_NS    dev
 //   CONTEXT_LAYER_DB    context_layer
 //   CONTEXT_LAYER_USER  root
-//   CONTEXT_LAYER_PASS  root
+//   CONTEXT_LAYER_PASS  (SURREAL_PASS from .env; no default)
+//   SURREAL_AUTH_LEVEL  root | namespace | database (where CONTEXT_LAYER_USER is defined)
 //   CONTEXT_LAYER_PYTHON  path to the context_layer venv python
 //                         (default: <CLI_DIR>/venv/bin/python, or venv\Scripts\python.exe on Windows)
 //   CONTEXT_LAYER_CLI_DIR  path to the context_layer checkout (default: set at deploy time)
@@ -77,7 +78,26 @@ const SURREAL_HTTP_URL = process.env.CONTEXT_LAYER_URL || process.env.SURREAL_HT
 const NS = process.env.CONTEXT_LAYER_NS || process.env.SURREAL_NS || "dev";
 const DB = process.env.CONTEXT_LAYER_DB || process.env.SURREAL_DB || "context_layer";
 const USER = process.env.CONTEXT_LAYER_USER || process.env.SURREAL_USER || "root";
-const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "root";
+const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "";
+// Level USER is defined at (root | namespace | database); see .env.example.
+const AUTH_LEVEL = (process.env.SURREAL_AUTH_LEVEL || "root").trim().toLowerCase();
+
+function authHeaders() {
+  const headers = {
+    Authorization: "Basic " + Buffer.from(`${USER}:${PASS}`).toString("base64"),
+    "Content-Type": "text/plain",
+    Accept: "application/json",
+    // SurrealDB 3.x renamed NS/DB to surreal-ns/surreal-db; send both for compat
+    NS: NS,
+    DB: DB,
+    "surreal-ns": NS,
+    "surreal-db": DB,
+  };
+  // Non-root users must say where they are defined, or basic auth fails.
+  if (AUTH_LEVEL === "namespace" || AUTH_LEVEL === "database") headers["surreal-auth-ns"] = NS;
+  if (AUTH_LEVEL === "database") headers["surreal-auth-db"] = DB;
+  return headers;
+}
 
 function fail(msg) {
   process.stderr.write(`[context-layer] ${msg}\n`);
@@ -92,19 +112,16 @@ async function resume(taskSlug) {
   try {
     res = await fetch(sqlUrl, {
       method: "POST",
-headers: {
-      Authorization: "Basic " + Buffer.from(`${USER}:${PASS}`).toString("base64"),
-      "Content-Type": "text/plain",
-      // SurrealDB 3.x renamed NS/DB to surreal-ns/surreal-db; send both for compat
-      NS: NS,
-      DB: DB,
-      "surreal-ns": NS,
-      "surreal-db": DB,
-    },
+      headers: authHeaders(),
       body: query,
     });
   } catch (e) {
     fail(`SurrealDB unreachable at ${SURREAL_HTTP_URL}: ${e.message}`);
+  }
+  if (res.status === 401) {
+    fail(PASS
+      ? `SurrealDB rejected ${USER}'s credentials (HTTP 401); check SURREAL_USER, SURREAL_PASS and SURREAL_AUTH_LEVEL`
+      : "SurrealDB HTTP 401: no password configured; set SURREAL_PASS in the Context Layer .env");
   }
   if (!res.ok) fail(`SurrealDB HTTP ${res.status}`);
   const rows = await res.json();

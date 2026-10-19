@@ -15,14 +15,20 @@ Endpoints:
 
 Auth: if CONTEXT_LAYER_API_KEY is set, every request needs
   Authorization: Bearer <key>  or  X-API-Key: <key>
+Without a key the server only binds to loopback and only answers requests
+whose Host is localhost (blocks DNS rebinding). Browsers may call it only
+from origins listed in CONTEXT_LAYER_CORS_ORIGINS (comma-separated).
 
 Run:  python scripts/api_server.py [--host 127.0.0.1] [--port 8123]
 """
 import argparse
 import asyncio
+import ipaddress
 import json
+import os
 import re
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -32,6 +38,9 @@ sys.path.insert(0, str(ROOT))
 
 import context_layer as cl  # noqa: E402
 from context_layer import auto_handoff, export_capsule as capsule  # noqa: E402
+from context_layer.log import configure_logging, get_logger  # noqa: E402
+
+log = get_logger("api")
 
 SEARCH_MODES = {
     "text": cl.search_handoffs,
@@ -41,6 +50,29 @@ SEARCH_MODES = {
 
 TASK_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+CORS_ORIGINS = {
+    o.strip().rstrip("/")
+    for o in os.environ.get("CONTEXT_LAYER_CORS_ORIGINS", "").split(",")
+    if o.strip()
+}
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def is_loopback(host: str) -> bool:
+    host = host.strip("[]")
+    if host in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_header_name(value: str) -> str:
+    """Hostname part of a Host header ('[::1]:8123' -> '::1', 'a:80' -> 'a')."""
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
 
 
 class ApiError(Exception):
@@ -68,8 +100,14 @@ def _parse_int(value: str, name: str) -> int:
         raise ApiError(400, f"invalid_{name}", f"{name} must be an integer")
 
 
+# One long-lived event loop for all request threads, so they share the
+# Context Layer database connection instead of reconnecting per request.
+_LOOP = asyncio.new_event_loop()
+threading.Thread(target=_LOOP.run_forever, name="context-layer-loop", daemon=True).start()
+
+
 def _run(coro):
-    return asyncio.run(coro)
+    return asyncio.run_coroutine_threadsafe(coro, _LOOP).result()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -78,10 +116,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, Authorization, X-API-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin and origin in CORS_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, Authorization, X-API-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
@@ -105,9 +147,24 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             raise ApiError(400, "invalid_json", "request body is not valid JSON")
 
+    def _host_ok(self) -> bool:
+        # Without an API key the server trusts local callers only; a rebound
+        # DNS name pointing at 127.0.0.1 still carries its own Host header.
+        if cl.API_KEY:
+            return True
+        return is_loopback(_host_header_name(self.headers.get("Host", "")))
+
     def _route(self, method: str) -> None:
+        if not self._host_ok():
+            return self._error(403, "forbidden_host", "requests must use a localhost Host")
         if not self._auth_ok():
             return self._error(401, "unauthorized", "invalid or missing API key")
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if method == "POST" and content_type != "application/json":
+            # A JSON content type forces a CORS preflight, so other websites
+            # can't fire "simple" cross-site POSTs at this server.
+            return self._error(415, "unsupported_media_type",
+                               "POST bodies must be sent as application/json")
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length > MAX_BODY_BYTES:
             return self._error(
@@ -125,8 +182,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(exc.status, exc.code, exc.message)
         except TypeError as exc:
             return self._error(400, "bad_arguments", f"bad arguments: {exc}")
-        except Exception as exc:
-            return self._error(500, "internal_error", f"{type(exc).__name__}: {exc}")
+        except Exception:
+            log.exception("%s %s failed", method, path)
+            return self._error(500, "internal_error", "internal error; see the server log")
 
     def _get(self, path: str, qs: dict) -> None:
         if path == "/health":
@@ -172,6 +230,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(201, _run(auto_handoff.summarize_and_store(**body)))
         if path == "/sync":
             project_dir = body.get("project_dir") or str(ROOT)
+            # Only write CONTEXT.md into initialized projects, not arbitrary folders.
+            if not (Path(project_dir) / ".context-layer.json").is_file():
+                raise ApiError(400, "not_a_project",
+                               "project_dir must contain .context-layer.json "
+                               "(run `context-layer init` there)")
             from context_layer import project_identity
             slug = project_identity.resolve_task_slug(project_dir)
             target = _run(capsule.sync_capsule(slug, project_dir))
@@ -187,10 +250,21 @@ class Handler(BaseHTTPRequestHandler):
         self._route("POST")
 
     def do_OPTIONS(self):
-        self._json(204, {})
+        if not self._host_ok():
+            return self._error(403, "forbidden_host", "requests must use a localhost Host")
+        self.send_response(204)
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin and origin in CORS_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, Authorization, X-API-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[api] " + (fmt % args) + "\n")
+        log.info("%s %s", self.address_string(), fmt % args)
 
 
 def main() -> int:
@@ -198,23 +272,30 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8123)
     args = parser.parse_args()
+    configure_logging("api", level=os.environ.get("CONTEXT_LAYER_LOG_LEVEL", "INFO"))
+
+    if not cl.API_KEY and not is_loopback(args.host):
+        log.error("refusing to listen on %s without authentication; set "
+                  "CONTEXT_LAYER_API_KEY in .env, or bind to 127.0.0.1", args.host)
+        return 2
 
     try:
-        asyncio.run(cl._ensure_embedder_loaded())
+        _run(cl._ensure_embedder_loaded())
     except Exception as exc:
-        print(f"🚧 Could not load the embedding model: {type(exc).__name__}: {exc}",
-              file=sys.stderr)
-        print("   Run `python scripts/diagnostics.py` for details.", file=sys.stderr)
+        log.error("could not load the embedding model (%s: %s); run "
+                  "`python scripts/diagnostics.py` for details", type(exc).__name__, exc)
         return 1
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[Context Layer] API listening on http://{args.host}:{args.port}", file=sys.stderr)
-    print("   Endpoints: /health /context/{slug} /capsule/{slug} /search "
-          "POST /handoffs /summarize /sync", file=sys.stderr)
+    log.info("API listening on http://%s:%s (GET /health /context/{slug} /capsule/{slug} "
+             "/search, POST /handoffs /summarize /sync)", args.host, args.port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
+        _run(cl.core.close_shared_connections())
     return 0
 
 

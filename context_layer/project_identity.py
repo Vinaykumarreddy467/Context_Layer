@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-logger = logging.getLogger("context-layer.identity")
+logger = logging.getLogger("context_layer.identity")
 
 IDENTITY_FILE = ".context-layer.json"
 ENV_OVERRIDE = "CONTEXT_LAYER_TASK_SLUG"

@@ -20,7 +20,7 @@ from typing import Optional
 import context_layer as cl
 
 _client = None
-logger = logging.getLogger("context-layer.auto-handoff")
+logger = logging.getLogger("context_layer.auto_handoff")
 
 
 def _get_client():
@@ -200,7 +200,7 @@ async def summarize_and_store(
 async def _extract_with_claude(transcript: str) -> dict:
     """Claude-based extraction (used only when ANTHROPIC_API_KEY is set)."""
     # Use a valid, current model; can be overridden via env
-    model = os.environ.get("CONTEXT_LAYER_CLAUDE_MODEL", "claude-3-5-sonnet-20241022")
+    model = os.environ.get("CONTEXT_LAYER_CLAUDE_MODEL", "claude-opus-5-5")
     response = _get_client().messages.create(
         model=model,
         max_tokens=1024,

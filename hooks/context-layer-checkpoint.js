@@ -73,7 +73,26 @@ const SURREAL_HTTP_URL = process.env.CONTEXT_LAYER_URL || process.env.SURREAL_HT
 const NS = process.env.CONTEXT_LAYER_NS || process.env.SURREAL_NS || "dev";
 const DB = process.env.CONTEXT_LAYER_DB || process.env.SURREAL_DB || "context_layer";
 const USER = process.env.CONTEXT_LAYER_USER || process.env.SURREAL_USER || "root";
-const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "root";
+const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "";
+// Level USER is defined at (root | namespace | database); see .env.example.
+const AUTH_LEVEL = (process.env.SURREAL_AUTH_LEVEL || "root").trim().toLowerCase();
+
+function authHeaders() {
+  const headers = {
+    Authorization: "Basic " + Buffer.from(`${USER}:${PASS}`).toString("base64"),
+    "Content-Type": "text/plain",
+    Accept: "application/json",
+    // SurrealDB 3.x renamed NS/DB to surreal-ns/surreal-db; send both for compat
+    NS: NS,
+    DB: DB,
+    "surreal-ns": NS,
+    "surreal-db": DB,
+  };
+  // Non-root users must say where they are defined, or basic auth fails.
+  if (AUTH_LEVEL === "namespace" || AUTH_LEVEL === "database") headers["surreal-auth-ns"] = NS;
+  if (AUTH_LEVEL === "database") headers["surreal-auth-db"] = DB;
+  return headers;
+}
 const TOKENS = Number(process.env.CONTEXT_LAYER_CHECKPOINT_TOKENS || 50000);
 const MIN_INTERVAL = Number(process.env.CONTEXT_LAYER_MIN_INTERVAL || 600);
 const GROWTH_PCT = Number(process.env.CONTEXT_LAYER_GROWTH_PCT || 0.3);
@@ -129,18 +148,16 @@ async function latestHandoff(taskSlug) {
   try {
     res = await fetch(sqlUrl, {
       method: "POST",
-      headers: {
-        Authorization: "Basic " + Buffer.from(`${USER}:${PASS}`).toString("base64"),
-        "Content-Type": "text/plain",
-        NS: NS,
-        DB: DB,
-        "surreal-ns": NS,
-        "surreal-db": DB,
-      },
+      headers: authHeaders(),
       body: query,
     });
   } catch (e) {
     fail(`SurrealDB unreachable at ${SURREAL_HTTP_URL}: ${e.message}`);
+  }
+  if (res.status === 401) {
+    fail(PASS
+      ? `SurrealDB rejected ${USER}'s credentials (HTTP 401); check SURREAL_USER, SURREAL_PASS and SURREAL_AUTH_LEVEL`
+      : "SurrealDB HTTP 401: no password configured; set SURREAL_PASS in the Context Layer .env");
   }
   if (!res.ok) fail(`SurrealDB HTTP ${res.status}`);
   const rows = await res.json();

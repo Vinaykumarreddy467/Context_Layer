@@ -18,7 +18,7 @@ The application schema is managed by the numbered SurrealQL files in this direct
 5. Start the MCP server or run `python scripts/run_migrations.py` to apply pending versions.
 6. Confirm the result with `python scripts/run_migrations.py --status`.
 
-The migration runner records a version only after its SQL statements complete. Keep each statement semicolon-delimited, as the current runner splits the file on semicolons. Avoid semicolons inside string literals or other constructs that would be broken by that split.
+Each migration file runs as one transaction together with its `schema_version` record (`context_layer/migrations.py`, shared by the MCP server and `scripts/run_migrations.py`). If any statement fails, the whole migration is rolled back and nothing is recorded. Don't put `USE NS ... DB ...` in a migration: the runner rejects it, because it would redirect the migration away from the configured `SURREAL_NS` / `SURREAL_DB`.
 
 ## Manual database and connections
 

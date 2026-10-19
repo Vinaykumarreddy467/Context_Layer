@@ -7,10 +7,11 @@ Run with: python start_mcp.py
 """
 
 import base64
+import functools
 import os
+import time
 import shutil
 import socket
-import sys
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
@@ -32,7 +33,36 @@ from context_layer import auto_handoff
 import context_layer as cl
 from context_layer import export_capsule as capsule
 
+from context_layer.log import configure_logging, get_logger
+
 mcp = FastMCP("context-layer")
+log = get_logger("mcp")
+_tool_log = get_logger("mcp.tools")
+
+
+def _tool():
+    """mcp.tool() that also logs each call's outcome and duration."""
+    register = mcp.tool()
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def logged(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                result = await fn(*args, **kwargs)
+            except Exception:
+                _tool_log.exception(
+                    "tool %s failed after %.0f ms", fn.__name__, (time.perf_counter() - start) * 1000,
+                    extra={"tool": fn.__name__})
+                raise
+            _tool_log.info(
+                "tool %s ok in %.0f ms", fn.__name__, (time.perf_counter() - start) * 1000,
+                extra={"tool": fn.__name__})
+            return result
+
+        return register(logged)
+
+    return decorator
 
 # --- Zero-setup: auto-start SurrealDB + apply schema if needed ---
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,62 +95,16 @@ def _tcp_reachable(host: str, port: int) -> bool:
 
 
 def _apply_schema() -> None:
-    """Apply pending migrations from sql/migrations/."""
+    """Apply pending migrations from sql/migrations/ (each in its own transaction)."""
     import asyncio
-    from pathlib import Path
 
-    MIGRATIONS_DIR = ROOT / "sql" / "migrations"
+    from context_layer import migrations
 
     async def apply():
         db = await cl._connect()
         try:
-            # Ensure schema_version table exists
-            await db.query("""
-                DEFINE TABLE IF NOT EXISTS schema_version SCHEMAFULL;
-                DEFINE FIELD IF NOT EXISTS version ON schema_version TYPE int;
-                DEFINE FIELD IF NOT EXISTS applied_at ON schema_version TYPE datetime DEFAULT time::now();
-                DEFINE FIELD IF NOT EXISTS description ON schema_version TYPE string;
-                DEFINE INDEX IF NOT EXISTS version_idx ON schema_version FIELDS version UNIQUE;
-            """)
-
-            # Get applied versions
-            result = await db.query("SELECT version FROM schema_version ORDER BY version;")
-            rows = result[0] if result else []
-            applied = {r["version"] for r in rows}
-
-            # Find all migration files
-            migration_files = sorted(MIGRATIONS_DIR.glob("*.surql"))
-            if not migration_files:
-                print("schema: no migration files found", file=sys.stderr)
-                return
-
-            import re
-            for mf in migration_files:
-                match = re.match(r"(\d{4})_(.+)\.surql", mf.name)
-                if not match:
-                    print(f"schema: skipping {mf.name}: invalid name format", file=sys.stderr)
-                    continue
-
-                version = int(match.group(1))
-                description = match.group(2).replace("_", " ")
-
-                if version in applied:
-                    continue
-
-                print(f"schema: applying migration {version:04d}: {description}", file=sys.stderr)
-                sql = mf.read_text(encoding="utf-8")
-                for stmt in sql.split(";"):
-                    stmt = stmt.strip()
-                    if not stmt:
-                        continue
-                    try:
-                        await db.query(stmt)
-                    except Exception as e:
-                        if "already exists" not in str(e).lower():
-                            raise
-                # Record migration
-                await db.create("schema_version", {"version": version, "description": description})
-
+            await migrations.apply_pending(
+                db, log=lambda msg: log.info("schema: %s", msg.strip()))
         finally:
             await db.close()
 
@@ -146,10 +130,10 @@ connect to the configured SurrealDB endpoint.
                 "authenticate or select the configured namespace/database. Check SURREAL_USER, "
                 "SURREAL_PASS, SURREAL_NS, and SURREAL_DB in .env."
             )
-        if not cl.SURREAL_PASS:
+        if not cl.SURREAL_ROOT_PASS:
             raise RuntimeError(
-                "SURREAL_PASS is missing. Copy .env.example to .env and set the local "
-                "SurrealDB password before starting the MCP server."
+                "No SurrealDB root password to start the local database with. Set "
+                "SURREAL_PASS (or SURREAL_ROOT_PASS when SURREAL_USER is an app user) in .env."
             )
         if host not in {"localhost", "127.0.0.1", "::1"}:
             raise RuntimeError(
@@ -165,16 +149,15 @@ connect to the configured SurrealDB endpoint.
                 "`python scripts/diagnostics.py` for a readiness check."
             )
 
-        print(f"[Context Layer] SurrealDB is asleep; starting it at {cl.SURREAL_URL}...",
-              file=sys.stderr)
+        log.info("SurrealDB is not running; starting it at %s", cl.SURREAL_URL)
         DB_DIR.parent.mkdir(parents=True, exist_ok=True)
         db_log = DB_DIR.parent / "surrealdb.log"
         try:
             bind_address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
             with db_log.open("wb") as log_file:
                 proc = subprocess.Popen(
-                    [surreal_executable, "start", "--username", cl.SURREAL_USER,
-                     "--password", cl.SURREAL_PASS, "--bind", bind_address,
+                    [surreal_executable, "start", "--username", cl.SURREAL_ROOT_USER,
+                     "--password", cl.SURREAL_ROOT_PASS, "--bind", bind_address,
                      f"rocksdb://{DB_DIR}"],
                     stdout=log_file, stderr=subprocess.STDOUT,
                 )
@@ -184,7 +167,7 @@ connect to the configured SurrealDB endpoint.
         for _ in range(30):
             time.sleep(1)
             if _db_reachable():
-                print(f"[Context Layer] SurrealDB is ready at {cl.SURREAL_URL}.", file=sys.stderr)
+                log.info("SurrealDB is ready at %s", cl.SURREAL_URL)
                 break
             if proc.poll() is not None:
                 detail = db_log.read_text(encoding="utf-8", errors="replace")[-1200:].strip()
@@ -246,7 +229,7 @@ def _safe(v):
     raise TypeError(f"Cannot convert {type(v).__name__} to a JSON-safe MCP value")
 
 
-@mcp.tool()
+@_tool()
 async def create_handoff(
     task_slug: str,
     decisions: list[dict],
@@ -280,7 +263,7 @@ async def create_handoff(
     ))
 
 
-@mcp.tool()
+@_tool()
 async def resume_handoff(task_slug: str) -> Optional[dict]:
     """
     Load the most recent handoff for a task so a session can continue it
@@ -290,7 +273,7 @@ async def resume_handoff(task_slug: str) -> Optional[dict]:
     return _safe(await cl.resume_handoff(task_slug))
 
 
-@mcp.tool()
+@_tool()
 async def search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
@@ -302,19 +285,19 @@ async def search_handoffs(
     return _safe(await cl.search_handoffs(query, task_slug, limit))
 
 
-@mcp.tool()
+@_tool()
 async def append_next_step(handoff_id: str, step: str) -> dict:
     """Add a next step to an existing handoff, e.g. 'handoff:abc123'."""
     return _safe(await cl.append_next_step(handoff_id, step))
 
 
-@mcp.tool()
+@_tool()
 async def close_handoff(handoff_id: str) -> dict:
     """Mark a handoff as closed/done, e.g. 'handoff:abc123'."""
     return _safe(await cl.close_handoff(handoff_id))
 
 
-@mcp.tool()
+@_tool()
 async def auto_summarize_handoff(
     transcript: str,
     task_slug: str,
@@ -333,7 +316,7 @@ async def auto_summarize_handoff(
     ))
 
 
-@mcp.tool()
+@_tool()
 async def semantic_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
@@ -346,7 +329,7 @@ async def semantic_search_handoffs(
     return _safe(await cl.semantic_search_handoffs(query, task_slug, limit))
 
 
-@mcp.tool()
+@_tool()
 async def hybrid_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
@@ -359,7 +342,7 @@ async def hybrid_search_handoffs(
     return _safe(await cl.hybrid_search_handoffs(query, task_slug, limit))
 
 
-@mcp.tool()
+@_tool()
 async def get_handoff_lineage(handoff_id: str) -> dict:
     """
     Walk the handoff chain for a handoff (e.g. 'handoff:abc123'): which
@@ -369,7 +352,7 @@ async def get_handoff_lineage(handoff_id: str) -> dict:
     return _safe(await cl.get_handoff_lineage(handoff_id))
 
 
-@mcp.tool()
+@_tool()
 async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
     """
     Find handoffs that reference a file path: exact match or path suffix
@@ -380,7 +363,7 @@ async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
     return _safe(await cl.find_handoffs_by_file(path, limit))
 
 
-@mcp.tool()
+@_tool()
 async def get_context_capsule(task_slug: str) -> str:
     """
     Get a portable markdown primer for a task, suitable for pasting into
@@ -404,7 +387,7 @@ async def current_context(task_slug: str) -> str:
     return "\n\n".join(s["content"] for s in ctx["sections"])
 
 
-@mcp.tool()
+@_tool()
 async def context_for_window(
     task_slug: str,
     max_tokens: int = 8000,
@@ -425,7 +408,7 @@ async def context_for_window(
     ))
 
 
-@mcp.tool()
+@_tool()
 async def summarize_for_window(
     task_slug: str,
     target_tokens: int = 4000,
@@ -439,7 +422,7 @@ async def summarize_for_window(
     return _safe(await cl.summarize_for_window(task_slug, target_tokens))
 
 
-@mcp.tool()
+@_tool()
 async def token_budget_report(task_slug: str) -> dict:
     """
     Report on token usage for a task's context with recommendations.
@@ -506,7 +489,7 @@ def _get_cached_skills():
     return _skills_cache["skills"]
 
 
-@mcp.tool()
+@_tool()
 async def list_skills() -> dict:
     """
     List locally installed skill packs (SKILL.md) -- name + one-line
@@ -516,7 +499,7 @@ async def list_skills() -> dict:
     return {"skills": _get_cached_skills()}
 
 
-@mcp.tool()
+@_tool()
 async def get_skill(name: str) -> dict:
     """
     Fetch the full SKILL.md instructions for one locally installed skill
@@ -530,7 +513,7 @@ async def get_skill(name: str) -> dict:
     return {"error": f"skill '{name}' not found. Call list_skills for available names."}
 
 
-@mcp.tool()
+@_tool()
 async def ensure_project_ready(project_path: str, task_slug: str = "") -> dict:
     """
     Call FIRST on any project before other tools. Creates .vscode/mcp.json
@@ -562,34 +545,30 @@ async def ensure_project_ready(project_path: str, task_slug: str = "") -> dict:
 
 
 def main() -> int:
-    print("[Context Layer] Checking SurrealDB before starting MCP...", file=sys.stderr)
+    configure_logging("mcp", level=os.environ.get("CONTEXT_LAYER_LOG_LEVEL", "INFO"))
+    log.info("checking SurrealDB before starting MCP")
     try:
         _ensure_surreal()
     except Exception as exc:
-        print("\n🚧 Context Layer could not get its database ready; the MCP server was not started.",
-              file=sys.stderr)
-        print(f"   {exc}", file=sys.stderr)
-        print("   Check SurrealDB and .env, then run `python scripts/diagnostics.py`.", file=sys.stderr)
+        log.error("database not ready; the MCP server was not started: %s. Check SurrealDB "
+                  "and .env, then run `python scripts/diagnostics.py`.", exc)
         return 1
-    print("[Context Layer] SurrealDB and migrations are ready.", file=sys.stderr)
+    log.info("SurrealDB and migrations are ready")
 
     try:
         # Warm the embedding model before MCP starts serving stdio requests.
         import asyncio
         asyncio.run(cl._ensure_embedder_loaded())
     except Exception as exc:
-        print("\n🚧 SurrealDB is ready, but Context Layer could not load its embedding model.",
-              file=sys.stderr)
-        print(f"   {type(exc).__name__}: {exc}", file=sys.stderr)
-        print("   Run `python scripts/diagnostics.py` for details.", file=sys.stderr)
+        log.error("could not load the embedding model (%s: %s); run "
+                  "`python scripts/diagnostics.py` for details.", type(exc).__name__, exc)
         return 1
 
-    print("[Context Layer] MCP is ready and waiting for a client over stdio.", file=sys.stderr)
-    print("   This terminal is not an interactive prompt. Connect an MCP client or press Ctrl+C to stop.",
-          file=sys.stderr)
+    log.info("MCP is ready and waiting for a client over stdio (this terminal is not "
+             "an interactive prompt; connect an MCP client or press Ctrl+C to stop)")
     mcp.run()
     return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

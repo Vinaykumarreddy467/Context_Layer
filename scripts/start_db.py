@@ -24,11 +24,15 @@ def _db_reachable() -> bool:
     try:
         import asyncio
         from surrealdb import AsyncSurreal
+        from context_layer.core import signin_params
 
         async def probe():
             db = AsyncSurreal(SURREAL_URL)
             await db.connect()
-            await db.signin({"username": SURREAL_USER, "password": SURREAL_PASS})
+            await db.signin(signin_params(
+                SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB,
+                os.environ.get("SURREAL_AUTH_LEVEL", "root").strip().lower(),
+            ))
             await db.use(SURREAL_NS, SURREAL_DB)
             await db.query("INFO FOR DB;")
             await db.close()
@@ -40,9 +44,11 @@ def _db_reachable() -> bool:
 
 
 def main() -> int:
-    if not SURREAL_PASS:
-        print("SURREAL_PASS is not set. Copy .env.example to .env and set a local password.",
-              file=sys.stderr)
+    from context_layer.core import SURREAL_ROOT_PASS, SURREAL_ROOT_USER
+
+    if not SURREAL_ROOT_PASS:
+        print("No root password set. Copy .env.example to .env and set SURREAL_PASS "
+              "(or SURREAL_ROOT_PASS when SURREAL_USER is an app user).", file=sys.stderr)
         return 1
 
     if _db_reachable():
@@ -55,7 +61,7 @@ def main() -> int:
         log_file = log_path.open("ab")
         try:
             proc = subprocess.Popen(
-                ["surreal", "start", "--username", SURREAL_USER, "--password", SURREAL_PASS,
+                ["surreal", "start", "--username", SURREAL_ROOT_USER, "--password", SURREAL_ROOT_PASS,
                  "--bind", "127.0.0.1:8010", f"rocksdb://{DB_DIR}"],
                 stdout=log_file, stderr=subprocess.STDOUT,
             )

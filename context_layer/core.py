@@ -8,12 +8,15 @@ Schema is managed by the versioned migrations in `sql/migrations/`.
 
 import asyncio
 import hashlib
+import hmac
 import os
 import re
-from datetime import datetime, timezone
-from typing import Optional
+import weakref
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Optional
 
 from surrealdb import AsyncSurreal
+from surrealdb.errors import NotAllowedError, TransportError
 from surrealdb.data.types.record_id import RecordID
 
 # Separates the generated summary from captured transcript text in raw_content.
@@ -26,6 +29,16 @@ SURREAL_NS = os.environ.get("SURREAL_NS", "dev")
 SURREAL_DB = os.environ.get("SURREAL_DB", "context_layer")
 SURREAL_USER = os.environ.get("SURREAL_USER", "root")
 SURREAL_PASS = os.environ.get("SURREAL_PASS", "")
+# Level SURREAL_USER is defined at: "root" (default), "namespace" or
+# "database". Use a database-level user (scripts/create_app_user.py) so the
+# app never holds root credentials.
+SURREAL_AUTH_LEVEL = os.environ.get("SURREAL_AUTH_LEVEL", "root").strip().lower()
+# Root credentials start the local server and create the app user. With a
+# root-level SURREAL_USER they default to it; otherwise set them explicitly.
+SURREAL_ROOT_USER = os.environ.get("SURREAL_ROOT_USER") or (
+    SURREAL_USER if SURREAL_AUTH_LEVEL == "root" else "root")
+SURREAL_ROOT_PASS = os.environ.get("SURREAL_ROOT_PASS") or (
+    SURREAL_PASS if SURREAL_AUTH_LEVEL == "root" else "")
 
 # Multi-tenancy: optional namespace prefix for isolation (e.g., "user_123_")
 # Set CONTEXT_LAYER_TENANT_PREFIX to enable. Empty = single-tenant (default).
@@ -106,20 +119,124 @@ def _tenant_ns(base_ns: str) -> str:
     return base_ns
 
 
+def signin_params(
+    user: str, password: str, ns: str, db: str, level: str = "root",
+) -> dict:
+    """Build SurrealDB signin credentials for a root, namespace or database user."""
+    if level not in {"root", "namespace", "database"}:
+        raise ValueError(
+            f"SURREAL_AUTH_LEVEL must be root, namespace or database, not {level!r}"
+        )
+    params = {"username": user, "password": password}
+    if level in {"namespace", "database"}:
+        params["namespace"] = ns
+    if level == "database":
+        params["database"] = db
+    return params
+
+
 async def _connect(ns: Optional[str] = None, db: Optional[str] = None) -> AsyncSurreal:
     """Connect to SurrealDB. Optional ns/db override for multi-tenancy."""
+    namespace, database_name = _tenant_ns(ns or SURREAL_NS), db or SURREAL_DB
     database = AsyncSurreal(SURREAL_URL)
     await database.connect()
-    await database.signin({"username": SURREAL_USER, "password": SURREAL_PASS})
-    await database.use(_tenant_ns(ns or SURREAL_NS), db or SURREAL_DB)
+    await database.signin(signin_params(
+        SURREAL_USER, SURREAL_PASS, namespace, database_name, SURREAL_AUTH_LEVEL,
+    ))
+    await database.use(namespace, database_name)
     return database
+
+
+CONNECT_ATTEMPTS = max(1, int(os.environ.get("CONTEXT_LAYER_DB_CONNECT_ATTEMPTS", "3")))
+# Errors that mean the socket is unusable (as opposed to a bad query).
+_CONNECTION_ERRORS = (OSError, TransportError, asyncio.TimeoutError)
+
+# One live connection per (event loop, namespace, database). Keyed weakly by
+# loop so connections from finished asyncio.run() calls are not reused.
+_shared_connections: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = (
+    weakref.WeakKeyDictionary())
+
+
+async def _connect_with_retry(ns: Optional[str] = None, db: Optional[str] = None) -> AsyncSurreal:
+    """_connect with exponential backoff for transient network errors (not auth errors)."""
+    delay = 0.25
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return await _connect(ns, db)
+        except _CONNECTION_ERRORS:
+            if attempt == CONNECT_ATTEMPTS:
+                raise
+            await asyncio.sleep(delay)
+            delay *= 2
+    raise AssertionError("unreachable")
+
+
+@asynccontextmanager
+async def _db(ns: Optional[str] = None, db: Optional[str] = None) -> AsyncIterator[AsyncSurreal]:
+    """Borrow this event loop's shared connection, opening it on first use.
+
+    The SDK multiplexes concurrent requests over one websocket, so callers
+    share it instead of paying a connect + signin per call. A connection error
+    discards it; the next call reconnects.
+    """
+    loop = asyncio.get_running_loop()
+    state = _shared_connections.get(loop)
+    if state is None:
+        state = _shared_connections[loop] = {"lock": asyncio.Lock(), "conns": {}}
+    key = (ns, db)
+    async with state["lock"]:
+        conn = state["conns"].get(key)
+        if conn is not None and not _is_alive(conn):
+            await _discard(state, key, conn)
+            conn = None
+        if conn is None:
+            conn = state["conns"][key] = await _connect_with_retry(ns, db)
+    try:
+        yield conn
+    except _CONNECTION_ERRORS:
+        await _discard(state, key, conn)
+        raise
+    except NotAllowedError as exc:
+        # The SDK silently reopens a dropped socket without signing in again,
+        # which surfaces as anonymous access; start over with a fresh login.
+        if "anonymous" in str(exc).lower():
+            await _discard(state, key, conn)
+        raise
+
+
+def _is_alive(conn: AsyncSurreal) -> bool:
+    """Whether the websocket and its reader are still up (SDK internals, guarded)."""
+    if getattr(conn, "socket", object()) is None:
+        return False
+    reader = getattr(conn, "recv_task", None)
+    return reader is None or not reader.done()
+
+
+async def _discard(state: dict, key: tuple, conn: AsyncSurreal) -> None:
+    if state["conns"].get(key) is conn:
+        del state["conns"][key]
+    try:
+        await conn.close()
+    except Exception:  # noqa: BLE001 - already broken; nothing to release
+        pass
+
+
+async def close_shared_connections() -> None:
+    """Close this event loop's shared connections (e.g. at server shutdown)."""
+    state = _shared_connections.pop(asyncio.get_running_loop(), None)
+    for conn in (state or {}).get("conns", {}).values():
+        try:
+            await conn.close()
+        except Exception:  # noqa: BLE001 - best effort during shutdown
+            pass
 
 
 def check_api_key(provided: Optional[str]) -> bool:
     """Verify API key if auth is enabled. Returns True if valid or auth disabled."""
     if not API_KEY:
         return True  # auth disabled
-    return provided == API_KEY
+    # Constant-time comparison so response timing doesn't leak the key.
+    return hmac.compare_digest((provided or "").encode("utf-8"), API_KEY.encode("utf-8"))
 
 
 # --- File/ref extraction: first-class metadata on handoffs ---
@@ -241,8 +358,7 @@ async def assemble_context(
     
     Each section is truncated to fit within max_tokens.
     """
-    db = await _connect()
-    try:
+    async with _db() as db:
         # 1. Get latest handoff
         latest_result = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug "
@@ -366,8 +482,6 @@ async def assemble_context(
             "total_tokens": total_tokens,
             "max_tokens": max_tokens,
         }
-    finally:
-        await db.close()
 
 
 async def get_current_context(task_slug: str) -> Optional[dict]:
@@ -408,8 +522,7 @@ async def create_handoff(
     """
     decisions = decisions or []
     next_steps = next_steps or []
-    db = await _connect()
-    try:
+    async with _db() as db:
         content_hash = _content_hash(raw_content)
         dup = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug AND content_hash = $hash "
@@ -472,14 +585,11 @@ async def create_handoff(
 
         created = await db.create("handoff", data)
         return created[0] if isinstance(created, list) else created
-    finally:
-        await db.close()
 
 
 async def get_latest_handoff(task_slug: str) -> Optional[dict]:
     """Fetch the most recent handoff for a task, without side effects."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         result = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug "
             "ORDER BY timestamp DESC LIMIT 1;",
@@ -487,8 +597,6 @@ async def get_latest_handoff(task_slug: str) -> Optional[dict]:
         )
         rows = result[0] if result else []
         return rows[0] if rows else None
-    finally:
-        await db.close()
 
 
 async def resume_handoff(task_slug: str) -> Optional[dict]:
@@ -496,19 +604,15 @@ async def resume_handoff(task_slug: str) -> Optional[dict]:
     latest = await get_latest_handoff(task_slug)
     if not latest:
         return None
-    db = await _connect()
-    try:
+    async with _db() as db:
         return await db.update(latest["id"]).merge({"status": "resumed"})
-    finally:
-        await db.close()
 
 
 async def search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Full-text (BM25) search across handoff content."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         if task_slug:
             sql = (
                 "SELECT id, task_slug, raw_content, files, refs, timestamp, "
@@ -528,16 +632,13 @@ async def search_handoffs(
 
         result = await db.query(sql, params)
         return result[0] if result else []
-    finally:
-        await db.close()
 
 
 async def semantic_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Semantic (vector) search across handoff content, using the HNSW index."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         vector = _embed(query)
         # Clamp limit to reasonable range for KNN literal
         k = max(1, min(int(limit), 100))
@@ -560,16 +661,13 @@ async def semantic_search_handoffs(
 
         result = await db.query(sql, params)
         return result[0] if result else []
-    finally:
-        await db.close()
 
 
 async def hybrid_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Hybrid search: BM25 full-text + vector semantic, fused with reciprocal rank fusion (search::rrf)."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         vector = _embed(query)
         pool = max(limit * 4, 10)  # candidate pool per leg; rrf re-ranks
         k = int(pool)  # <|K, EF|> requires a literal integer, not a param
@@ -608,16 +706,13 @@ async def hybrid_search_handoffs(
         if not isinstance(fused, list):
             return []
         return fused[:limit]
-    finally:
-        await db.close()
 
 
 async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
     """Find handoffs referencing a file path: exact match or path suffix
     (e.g. 'auth.py' matches 'src/auth.py'). Answers 'which handoffs touched
     this file'."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         result = await db.query(
             "SELECT id, task_slug, git_branch, timestamp, files, refs FROM handoff "
             "WHERE files != NONE AND string::contains(array::join(files, ' '), $path) "
@@ -625,14 +720,11 @@ async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
             {"path": path, "limit": limit},
         )
         return result[0] if result else []
-    finally:
-        await db.close()
 
 
 async def get_handoff_lineage(handoff_id: str) -> dict:
     """Walk the handoff chain: what this handoff continues from, and what continued from it."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         backward = await db.query(
             "SELECT * FROM type::record($id)->continues_from->handoff;",
             {"id": handoff_id},
@@ -646,27 +738,21 @@ async def get_handoff_lineage(handoff_id: str) -> dict:
             "continues_from": backward[0] if backward else [],
             "continued_by": forward[0] if forward else [],
         }
-    finally:
-        await db.close()
 
 
 async def append_next_step(handoff_id: str, step: str) -> dict:
     """Append a next step to an existing handoff without overwriting the array."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         result = await db.query(
             "UPDATE type::record($id) SET next_steps += $step RETURN AFTER;",
             {"id": handoff_id, "step": step},
         )
         return result[0][0]
-    finally:
-        await db.close()
 
 
 async def close_handoff(handoff_id: str) -> dict:
     """Mark a handoff as closed."""
-    db = await _connect()
-    try:
+    async with _db() as db:
         result = await db.query(
             "UPDATE type::record($id) MERGE $data RETURN AFTER;",
             {"id": handoff_id, "data": {"status": "closed"}},
@@ -675,8 +761,6 @@ async def close_handoff(handoff_id: str) -> dict:
         if not rows:
             raise ValueError(f"Handoff not found: {handoff_id}")
         return rows[0]
-    finally:
-        await db.close()
 
 
 # --- Window management (new) ---
@@ -702,14 +786,11 @@ async def summarize_for_window(
         return {"action": "none", "context": ctx, "reason": "already within budget"}
     
     # Extract key info for compression
-    db = await _connect()
-    try:
+    async with _db() as db:
         latest_result = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug ORDER BY timestamp DESC LIMIT 1;",
             {"slug": task_slug},
         )
-    finally:
-        await db.close()
     latest_rows = latest_result[0] if latest_result else []
     if not latest_rows:
         return {"action": "none", "context": ctx, "reason": "no handoffs"}
@@ -727,8 +808,7 @@ async def summarize_for_window(
 """
     
     # Create new handoff with compressed content
-    db = await _connect()
-    try:
+    async with _db() as db:
         files, refs = extract_files_refs(compressed)
         created = await db.create("handoff", {
             "task_slug": task_slug,
@@ -751,8 +831,6 @@ async def summarize_for_window(
             "new_tokens": _estimate_tokens(compressed),
             "context": await assemble_context(task_slug, max_tokens=target_tokens),
         }
-    finally:
-        await db.close()
 
 
 async def get_lineage_ids(handoff_id: str, _seen: Optional[set[str]] = None) -> list:
@@ -762,8 +840,7 @@ async def get_lineage_ids(handoff_id: str, _seen: Optional[set[str]] = None) -> 
     if current_id in seen:
         return []
     seen.add(current_id)
-    db = await _connect()
-    try:
+    async with _db() as db:
         result = await db.query(
             "SELECT * FROM type::record($id)->continues_from->handoff;",
             {"id": handoff_id},
@@ -778,8 +855,6 @@ async def get_lineage_ids(handoff_id: str, _seen: Optional[set[str]] = None) -> 
             ids.append(predecessor_id)
             ids.extend(await get_lineage_ids(predecessor_id, seen))
         return ids
-    finally:
-        await db.close()
 
 
 async def get_token_budget_report(task_slug: str) -> dict:
@@ -788,14 +863,11 @@ async def get_token_budget_report(task_slug: str) -> dict:
     Useful for monitoring and debugging window pressure.
     """
     ctx = await assemble_context(task_slug, max_tokens=32000)
-    db = await _connect()
-    try:
+    async with _db() as db:
         latest_result = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug ORDER BY timestamp DESC LIMIT 1;",
             {"slug": task_slug},
         )
-    finally:
-        await db.close()
     latest_rows = latest_result[0] if latest_result else []
     
     return {

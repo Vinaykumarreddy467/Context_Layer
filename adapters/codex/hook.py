@@ -19,6 +19,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import context_layer as cl  # noqa: E402
 from context_layer import auto_handoff, export_capsule as capsule, project_identity  # noqa: E402
+from context_layer.log import configure_logging  # noqa: E402
+
+log = configure_logging("hook")
 
 
 def _git_branch(cwd: str) -> str:
@@ -135,6 +138,8 @@ async def _save_handoff(payload: dict, cwd: str, task_slug: str) -> None:
     )
     if handoff.get("error"):
         raise RuntimeError(handoff["error"])
+    log.info("saved handoff %s on %s (task=%s)", handoff.get("id"),
+             payload.get("hook_event_name"), task_slug)
     await capsule.sync_capsule(task_slug, cwd)
 
 
@@ -153,6 +158,7 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except Exception as exc:
-        print(f"context-layer Codex hook failed (non-blocking): {exc}", file=sys.stderr)
+    except Exception:
+        # Clients often hide hook stderr; the log file keeps the traceback.
+        log.exception("context-layer hook failed (non-blocking)")
         sys.exit(0)

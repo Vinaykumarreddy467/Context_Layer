@@ -64,14 +64,16 @@ async def _connect_db(env: dict[str, str]):
 
     db = AsyncSurreal(env.get("SURREAL_URL", DEFAULT_ENV["SURREAL_URL"]))
     await db.connect()
-    await db.signin({
-        "username": env.get("SURREAL_USER", DEFAULT_ENV["SURREAL_USER"]),
-        "password": env.get("SURREAL_PASS", DEFAULT_ENV["SURREAL_PASS"]),
-    })
-    await db.use(
-        env.get("SURREAL_NS", DEFAULT_ENV["SURREAL_NS"]),
-        env.get("SURREAL_DB", DEFAULT_ENV["SURREAL_DB"]),
-    )
+    from context_layer.core import signin_params
+
+    ns = env.get("SURREAL_NS", DEFAULT_ENV["SURREAL_NS"])
+    database = env.get("SURREAL_DB", DEFAULT_ENV["SURREAL_DB"])
+    await db.signin(signin_params(
+        env.get("SURREAL_USER", DEFAULT_ENV["SURREAL_USER"]),
+        env.get("SURREAL_PASS", DEFAULT_ENV["SURREAL_PASS"]),
+        ns, database, env.get("SURREAL_AUTH_LEVEL", "root").strip().lower(),
+    ))
+    await db.use(ns, database)
     await db.query("INFO FOR DB;")
     return db
 
