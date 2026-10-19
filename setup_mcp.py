@@ -12,7 +12,8 @@ Writes (merging with existing files, never clobbering):
   .vscode/mcp.json          VS Code
   .cursor/mcp.json          Cursor
   opencode.json(c)          OpenCode / OpenWork (merged)
-  .claude/settings.json     Claude Code
+  .mcp.json                 Claude Code (MCP server)
+  .claude/settings.json     Claude Code (SessionStart / PreCompact / SessionEnd hooks)
   ~/.config/claude-desktop/claude_desktop_config.json   Claude Desktop (global)
   copilot-hooks.json        Copilot (merged; wires checkpoint + resume hooks)
   .codex/hooks.json         Codex (loads context at startup; saves on compact/end)
@@ -167,18 +168,41 @@ def write_opencode(project_root: Path, server: dict):
 
 
 def write_claude_code(project_root: Path, server: dict):
-    d = project_root / ".claude"
-    d.mkdir(parents=True, exist_ok=True)
-    target = d / "settings.json"
-    data = _read_json_object(target, {})
+    """Register the MCP server in .mcp.json and lifecycle hooks in .claude/settings.json.
+
+    Claude Code reads project MCP servers only from .mcp.json; an mcpServers
+    key in .claude/settings.json is ignored, so a stale one is removed here.
+    """
+    mcp_target = project_root / ".mcp.json"
+    data = _read_json_object(mcp_target, {})
     servers = data.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        raise RuntimeError(f"Cannot safely merge {target}: 'mcpServers' must be an object")
+        raise RuntimeError(f"Cannot safely merge {mcp_target}: 'mcpServers' must be an object")
     servers[server["name"]] = {
-        "command": server["command"], "args": server["args"], "env": server["env"],
+        "type": "stdio", "command": server["command"], "args": server["args"], "env": server["env"],
     }
-    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"  [OK] .claude/settings.json")
+    mcp_target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print("  [OK] .mcp.json")
+
+    target = project_root / ".claude" / "settings.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    settings = _read_json_object(target, {})
+    stale = settings.get("mcpServers")
+    if isinstance(stale, dict) and server["name"] in stale:
+        del stale[server["name"]]
+        if not stale:
+            del settings["mcpServers"]
+    enabled = settings.setdefault("enabledMcpjsonServers", [])
+    if isinstance(enabled, list) and server["name"] not in enabled:
+        enabled.append(server["name"])
+    # Claude Code's hook payload (hook_event_name, transcript_path, cwd) and
+    # SessionStart additionalContext output match Codex's, so the same adapter serves both.
+    command = f'"{venv_python_path(ROOT).as_posix()}" "{(ROOT / "adapters" / "codex" / "hook.py").as_posix()}"'
+    _merge_hook_py_hooks(settings, command, (
+        ("SessionStart", "startup|resume|clear|compact"), ("PreCompact", None), ("SessionEnd", None),
+    ))
+    target.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    print("  [OK] .claude/settings.json (hooks)")
 
 
 def write_claude_desktop(server: dict):
@@ -237,33 +261,26 @@ def write_copilot_hooks(project_root: Path):
     print(f"  [OK] copilot-hooks.json (merged)")
 
 
-def write_codex_hooks(project_root: Path):
-    """Install project-scoped Codex lifecycle hooks for context handoffs."""
-    target = project_root / ".codex" / "hooks.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = {"hooks": {}}
-    if target.exists():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
+def _normalize_cmd(cmd: str) -> str:
+    """Normalize a hook command for comparison (path separators, quotes, case)."""
+    return cmd.replace("\\", "/").replace('"', '').lower()
+
+
+def _merge_hook_py_hooks(data: dict, command: str, events) -> None:
+    """Merge adapters/codex/hook.py lifecycle hooks into a hooks config in place.
+
+    events: (event name, matcher or None) pairs. Hook entries pointing at a
+    hook.py from another checkout or OS (e.g. a committed Windows venv path)
+    would fail to launch here, so they are dropped.
+    """
     hooks = data.setdefault("hooks", {})
-    command = f'"{VENV_PYTHON}" "{ROOT / "adapters" / "codex" / "hook.py"}"'
-
-    # Normalize command for comparison (handle path separators, etc.)
-    def normalize_cmd(cmd: str) -> str:
-        return cmd.replace("\\", "/").replace('"', '').lower()
-
-    normalized_command = normalize_cmd(command)
+    normalized_command = _normalize_cmd(command)
 
     def is_stale_context_layer(hook: dict) -> bool:
-        # A Context Layer hook from another checkout or OS (e.g. a committed
-        # Windows venv path) would fail to launch here, so drop it.
-        cmd = normalize_cmd(str(hook.get("command", "")))
+        cmd = _normalize_cmd(str(hook.get("command", "")))
         return cmd.rstrip().endswith("adapters/codex/hook.py") and cmd != normalized_command
 
-    for event, matcher in (("SessionStart", "startup|resume|compact"),
-                           ("PreCompact", ".*"), ("SessionEnd", None)):
+    for event, matcher in events:
         groups = []
         for group in hooks.get(event, []):
             kept = [h for h in group.get("hooks", []) if not is_stale_context_layer(h)]
@@ -274,7 +291,7 @@ def write_codex_hooks(project_root: Path):
         hooks[event] = groups
         # Check if a Context Layer hook already exists for this event
         has_context_layer = any(
-            normalize_cmd(str(group.get("hooks", [{}])[0].get("command", ""))) == normalized_command
+            _normalize_cmd(str(group.get("hooks", [{}])[0].get("command", ""))) == normalized_command
             for group in groups
         )
         if has_context_layer:
@@ -285,6 +302,22 @@ def write_codex_hooks(project_root: Path):
         if matcher is not None:
             group["matcher"] = matcher
         groups.append(group)
+
+
+def write_codex_hooks(project_root: Path):
+    """Install project-scoped Codex lifecycle hooks for context handoffs."""
+    target = project_root / ".codex" / "hooks.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = {"hooks": {}}
+    if target.exists():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    command = f'"{VENV_PYTHON}" "{ROOT / "adapters" / "codex" / "hook.py"}"'
+    _merge_hook_py_hooks(data, command, (
+        ("SessionStart", "startup|resume|compact"), ("PreCompact", ".*"), ("SessionEnd", None),
+    ))
     target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print("  [OK] .codex/hooks.json")
 
@@ -294,13 +327,19 @@ def deploy_hooks_and_plugin(project_root: Path, platforms: dict):
         return
     hooks_dir = project_root / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
+    venv_python = venv_python_path(ROOT).as_posix()
     for name in ("context-layer-checkpoint.js", "context-layer-handoff.js"):
         src = ROOT / "hooks" / name
-        if not src.exists():
-            continue
         dst = hooks_dir / name
-        if not dst.exists() or dst.read_text() != src.read_text():
-            dst.write_text(src.read_text())
+        # In the Context Layer checkout itself the source is the deployed hook;
+        # it resolves the checkout and venv at runtime, so leave it untouched.
+        if not src.exists() or dst.resolve() == src.resolve():
+            continue
+        text = (src.read_text(encoding="utf-8")
+                .replace('"__CONTEXT_LAYER_DIR__"', json.dumps(ROOT.as_posix()))
+                .replace('"__CONTEXT_LAYER_PYTHON__"', json.dumps(venv_python)))
+        if not dst.exists() or dst.read_text(encoding="utf-8") != text:
+            dst.write_text(text, encoding="utf-8")
             print(f"  [OK] hooks/{name}")
     if not platforms.get("opencode"):
         return
@@ -308,8 +347,6 @@ def deploy_hooks_and_plugin(project_root: Path, platforms: dict):
     plugin_dir.mkdir(parents=True, exist_ok=True)
     src = ROOT / "adapters" / "opencode" / "context-layer-plugin.ts"
     dst = plugin_dir / "context-layer.ts"
-    hooks_dir = project_root / "hooks"
-    venv_python = venv_python_path(ROOT).as_posix()
     text = (src.read_text()
             .replace("__CONTEXT_LAYER_DIR__", ROOT.as_posix())
             .replace("__CHECKPOINT_JS__", (hooks_dir / "context-layer-checkpoint.js").as_posix())

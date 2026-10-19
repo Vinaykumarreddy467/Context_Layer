@@ -1,8 +1,10 @@
-"""Codex lifecycle adapter for loading and saving Context Layer handoffs.
+"""Codex / Claude Code lifecycle adapter for loading and saving Context Layer handoffs.
 
-Codex passes one JSON event on stdin. SessionStart injects the latest saved
-context; PreCompact and SessionEnd capture the session transcript. Hook errors
-are reported to stderr and never prevent Codex from continuing.
+Codex and Claude Code both pass one JSON event on stdin (hook_event_name,
+cwd, transcript_path, session_id) and accept the same SessionStart
+hookSpecificOutput.additionalContext reply. SessionStart injects the latest
+saved context; PreCompact and SessionEnd capture the session transcript. Hook
+errors are reported to stderr and never prevent the client from continuing.
 """
 
 import asyncio
@@ -35,10 +37,11 @@ def _git_branch(cwd: str) -> str:
 
 
 def _read_transcript(transcript_path: str | None) -> str:
-    """Extract message text from Codex's JSONL transcript defensively.
+    """Extract message text from a Codex or Claude Code JSONL transcript defensively.
 
-    Codex documents transcript_path as a convenience field whose wire format
-    may change, so unknown records and content blocks are ignored safely.
+    Codex nests messages under "payload", Claude Code under "message". Codex
+    documents transcript_path as a convenience field whose wire format may
+    change, so unknown records and content blocks are ignored safely.
     """
     if not transcript_path:
         return ""
@@ -60,7 +63,7 @@ def _read_transcript(transcript_path: str | None) -> str:
             if not isinstance(entry, dict):
                 continue
 
-            payload = entry.get("payload", entry)
+            payload = entry.get("payload") or entry.get("message") or entry
             if not isinstance(payload, dict):
                 continue
             role = payload.get("role") or entry.get("role")
@@ -88,7 +91,7 @@ async def _latest_handoff_id(task_slug: str) -> str | None:
     db = await cl._connect()
     try:
         result = await db.query(
-            "SELECT id FROM handoff WHERE task_slug = $slug "
+            "SELECT id, timestamp FROM handoff WHERE task_slug = $slug "
             "ORDER BY timestamp DESC LIMIT 1;",
             {"slug": task_slug},
         )

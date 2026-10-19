@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -68,7 +69,9 @@ async def main():
             "git_branch": "main",
             "decisions": [{"text": "MCP e2e works", "rationale": "Proving the stdio path"}],
             "next_steps": ["Verify all tools"],
-            "raw_content": "End-to-end MCP test handoff.",
+            # Unique per run so content-hash dedup can't return a handoff a
+            # previous run already closed; mentions auth.py for step 12.
+            "raw_content": f"End-to-end MCP test handoff {uuid.uuid4().hex}. Touched src/auth.py.",
         },
     })
     content = r["result"]["content"][0]["text"]
@@ -131,8 +134,15 @@ async def main():
 
     # 12. find_handoffs_by_file
     r = await call("tools/call", {"name": "find_handoffs_by_file", "arguments": {"path": "auth.py", "limit": 5}})
-    by_file = json.loads(r["result"]["content"][0]["text"])
+    # FastMCP sends one content item per list element (none for an empty
+    # list); structuredContent always carries the full result.
+    structured = r["result"].get("structuredContent")
+    if structured is not None:
+        by_file = structured.get("result", structured)
+    else:
+        by_file = [json.loads(c["text"]) for c in r["result"]["content"]]
     print("12. FIND_BY_FILE: hits:", len(by_file))
+    assert any(str(h.get("id")) == hid for h in by_file), "step-3 handoff not found by file"
 
     # 13. get_context_capsule
     r = await call("tools/call", {"name": "get_context_capsule", "arguments": {"task_slug": "e2e-test"}})

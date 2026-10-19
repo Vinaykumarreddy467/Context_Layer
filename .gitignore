@@ -55,3 +55,6 @@ copilot-hooks.json
 .codex/hooks.json
 .cursor/mcp.json
 opencode.json
+
+# Claude Code project MCP config (absolute paths; regenerate with `context-layer init`).
+.mcp.json

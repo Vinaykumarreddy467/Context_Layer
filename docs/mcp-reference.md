@@ -49,7 +49,7 @@ Text and semantic search results include each handoff's `id` so callers can trac
 | Client/pattern | Integration | Behavior and caveat |
 |---|---|---|
 | Codex | `adapters/codex/hook.py` | Loads context at session start; saves before compaction and at session end. MCP server registration and project hook trust are separate client steps. |
-| Claude Code | `hooks/pre_compact.py` | Captures at the configured `PreCompact` event. |
+| Claude Code | `adapters/codex/hook.py` | `context-layer init` writes the server to `.mcp.json` and wires `SessionStart` / `PreCompact` / `SessionEnd` hooks into `.claude/settings.json`. |
 | VS Code Copilot | `adapters/copilot/pre_compact.py` | Pre-compaction integration; event/payload support depends on the client version. |
 | OpenCode | `adapters/opencode/` | Plugins and hooks connect to session/compaction lifecycle events. |
 | Custom Python agent | `adapters/generic_loop.py`, `context_layer/trigger.py` | Example token-threshold checkpoint flow. |

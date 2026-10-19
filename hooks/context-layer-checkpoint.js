@@ -26,8 +26,8 @@ const { execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
-function loadEnv() {
-  const envPath = path.join(process.cwd(), ".env");
+function loadEnv(dir) {
+  const envPath = path.join(dir, ".env");
   if (fs.existsSync(envPath)) {
     const content = fs.readFileSync(envPath, "utf-8");
     for (const line of content.split("\n")) {
@@ -46,19 +46,34 @@ function loadEnv() {
   }
 }
 
-loadEnv();
+loadEnv(process.cwd());
+
+// setup_mcp.py fills the placeholders below when it deploys this hook into
+// another project. Run in place (still a placeholder), the checkout is this
+// file's parent directory and the venv layout follows the current OS.
+const DEPLOYED_CLI_DIR = "__CONTEXT_LAYER_DIR__";
+const DEPLOYED_PYTHON = "__CONTEXT_LAYER_PYTHON__";
+const isPlaceholder = (v) => v.startsWith("__") && v.endsWith("__");
+const CLI_DIR =
+  process.env.CONTEXT_LAYER_CLI_DIR ||
+  (isPlaceholder(DEPLOYED_CLI_DIR) ? path.resolve(__dirname, "..") : DEPLOYED_CLI_DIR);
+// The project .env wins; the checkout .env supplies the DB credentials
+// when the hook runs inside another project.
+loadEnv(CLI_DIR);
+
+const PYTHON =
+  process.env.CONTEXT_LAYER_PYTHON ||
+  (isPlaceholder(DEPLOYED_PYTHON)
+    ? process.platform === "win32"
+      ? path.join(CLI_DIR, "venv", "Scripts", "python.exe")
+      : path.join(CLI_DIR, "venv", "bin", "python")
+    : DEPLOYED_PYTHON);
 
 const SURREAL_HTTP_URL = process.env.CONTEXT_LAYER_URL || process.env.SURREAL_HTTP_URL || "http://127.0.0.1:8010";
 const NS = process.env.CONTEXT_LAYER_NS || process.env.SURREAL_NS || "dev";
 const DB = process.env.CONTEXT_LAYER_DB || process.env.SURREAL_DB || "context_layer";
 const USER = process.env.CONTEXT_LAYER_USER || process.env.SURREAL_USER || "root";
 const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "root";
-const PYTHON =
-  process.env.CONTEXT_LAYER_PYTHON ||
-  "C:\\Users\\Vinaykumar.R\\Downloads\\context_layer\\context_layer\\venv\\Scripts\\python.exe";
-const CLI_DIR =
-  process.env.CONTEXT_LAYER_CLI_DIR ||
-  "C:\\Users\\Vinaykumar.R\\Downloads\\context_layer\\context_layer";
 const TOKENS = Number(process.env.CONTEXT_LAYER_CHECKPOINT_TOKENS || 50000);
 const MIN_INTERVAL = Number(process.env.CONTEXT_LAYER_MIN_INTERVAL || 600);
 const GROWTH_PCT = Number(process.env.CONTEXT_LAYER_GROWTH_PCT || 0.3);
@@ -93,7 +108,7 @@ function autoSlug() {
   } catch {
     /* not a git repo */
   }
-  return require("path").basename(process.cwd());
+  return path.basename(process.cwd());
 }
 
 function gitBranch() {
@@ -192,7 +207,7 @@ async function main() {
   const branch = gitBranch();
   const out = execFileSync(
     PYTHON,
-    [CLI_DIR + "\\scripts\\handoff_cli.py", "summarize", taskSlug, branch],
+    [path.join(CLI_DIR, "scripts", "handoff_cli.py"), "summarize", taskSlug, branch],
     { encoding: "utf-8", input: transcript, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }
   );
   let id = "";

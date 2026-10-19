@@ -13,7 +13,7 @@ context_layer/
 │   ├── project_identity.py           # Stable task_slug resolution
 │   └── trigger.py                    # Token-budget checkpoint trigger
 ├── adapters/                         # Agent and framework integrations
-│   ├── codex/hook.py                 # Codex SessionStart/PreCompact/SessionEnd hooks
+│   ├── codex/hook.py                 # Codex + Claude Code SessionStart/PreCompact/SessionEnd hooks
 │   ├── copilot/                      # VS Code Copilot adapter
 │   ├── opencode/                     # OpenCode hooks and plugins
 │   ├── generic_loop.py               # Framework integration examples

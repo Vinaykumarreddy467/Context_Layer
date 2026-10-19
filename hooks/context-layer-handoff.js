@@ -17,8 +17,9 @@
 //   CONTEXT_LAYER_DB    context_layer
 //   CONTEXT_LAYER_USER  root
 //   CONTEXT_LAYER_PASS  root
-//   CONTEXT_LAYER_PYTHON  path to the context_layer venv python.exe
-//   CONTEXT_LAYER_CLI_DIR  path to the context_layer checkout
+//   CONTEXT_LAYER_PYTHON  path to the context_layer venv python
+//                         (default: <CLI_DIR>/venv/bin/python, or venv\Scripts\python.exe on Windows)
+//   CONTEXT_LAYER_CLI_DIR  path to the context_layer checkout (default: set at deploy time)
 //
 // IMPORTANT: SurrealDB must be started with HTTP endpoint enabled:
 //   surreal start --http --user root --pass root --bind 127.0.0.1:8010 rocksdb://./data/handoffs.db
@@ -29,8 +30,8 @@ const { execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
-function loadEnv() {
-  const envPath = path.join(process.cwd(), ".env");
+function loadEnv(dir) {
+  const envPath = path.join(dir, ".env");
   if (fs.existsSync(envPath)) {
     const content = fs.readFileSync(envPath, "utf-8");
     for (const line of content.split("\n")) {
@@ -49,19 +50,34 @@ function loadEnv() {
   }
 }
 
-loadEnv();
+loadEnv(process.cwd());
+
+// setup_mcp.py fills the placeholders below when it deploys this hook into
+// another project. Run in place (still a placeholder), the checkout is this
+// file's parent directory and the venv layout follows the current OS.
+const DEPLOYED_CLI_DIR = "__CONTEXT_LAYER_DIR__";
+const DEPLOYED_PYTHON = "__CONTEXT_LAYER_PYTHON__";
+const isPlaceholder = (v) => v.startsWith("__") && v.endsWith("__");
+const CLI_DIR =
+  process.env.CONTEXT_LAYER_CLI_DIR ||
+  (isPlaceholder(DEPLOYED_CLI_DIR) ? path.resolve(__dirname, "..") : DEPLOYED_CLI_DIR);
+// The project .env wins; the checkout .env supplies the DB credentials
+// when the hook runs inside another project.
+loadEnv(CLI_DIR);
+
+const PYTHON =
+  process.env.CONTEXT_LAYER_PYTHON ||
+  (isPlaceholder(DEPLOYED_PYTHON)
+    ? process.platform === "win32"
+      ? path.join(CLI_DIR, "venv", "Scripts", "python.exe")
+      : path.join(CLI_DIR, "venv", "bin", "python")
+    : DEPLOYED_PYTHON);
 
 const SURREAL_HTTP_URL = process.env.CONTEXT_LAYER_URL || process.env.SURREAL_HTTP_URL || "http://127.0.0.1:8010";
 const NS = process.env.CONTEXT_LAYER_NS || process.env.SURREAL_NS || "dev";
 const DB = process.env.CONTEXT_LAYER_DB || process.env.SURREAL_DB || "context_layer";
 const USER = process.env.CONTEXT_LAYER_USER || process.env.SURREAL_USER || "root";
 const PASS = process.env.CONTEXT_LAYER_PASS || process.env.SURREAL_PASS || "root";
-const PYTHON =
-  process.env.CONTEXT_LAYER_PYTHON ||
-  "C:\\Users\\Vinaykumar.R\\Downloads\\context_layer\\context_layer\\venv\\Scripts\\python.exe";
-const CLI_DIR =
-  process.env.CONTEXT_LAYER_CLI_DIR ||
-  "C:\\Users\\Vinaykumar.R\\Downloads\\context_layer\\context_layer";
 
 function fail(msg) {
   process.stderr.write(`[context-layer] ${msg}\n`);
@@ -117,7 +133,7 @@ headers: {
 }
 
 function summarize(taskSlug, branch, transcriptFile) {
-  const cli = `${CLI_DIR}\\handoff_cli.py`;
+  const cli = path.join(CLI_DIR, "scripts", "handoff_cli.py");
   const args = [cli, "summarize", taskSlug, branch];
   if (transcriptFile) args.push("--transcript-file", transcriptFile);
   try {
@@ -157,7 +173,7 @@ function autoSlug() {
   } catch {
     /* not a git repo */
   }
-  return require("path").basename(process.cwd());
+  return path.basename(process.cwd());
 }
 
 async function main() {

@@ -15,12 +15,49 @@ ROOT = Path(__file__).resolve().parent
 from setup_mcp import venv_python_path
 
 
-def install_windows_cli(venv_python: Path) -> None:
-    """Expose the installed CLI globally for this Windows user."""
-    if sys.platform != "win32":
-        print("[CLI] Automatic global command registration currently supports Windows only.")
+def install_cli(venv_python: Path) -> None:
+    """Expose the installed `context-layer` command globally for this user."""
+    if sys.platform == "win32":
+        install_windows_cli(venv_python)
+    else:
+        install_posix_cli(venv_python)
+
+
+def install_posix_cli(venv_python: Path) -> None:
+    """Symlink the venv's context-layer launcher into ~/.local/bin (Linux/macOS)."""
+    launcher = venv_python.parent / "context-layer"
+    if not launcher.is_file():
+        print(f"[CLI] Command launcher missing: {launcher}")
         return
 
+    bin_dir = Path.home() / ".local" / "bin"
+    link = bin_dir / "context-layer"
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            if link.resolve() == launcher.resolve():
+                print(f"[CLI] `context-layer` already linked: {link} -> {launcher}")
+                return
+            link.unlink()  # points at another (e.g. moved or deleted) checkout
+        elif link.exists():
+            print(f"[CLI] {link} exists and is not a symlink; leaving it untouched.")
+            print(f"      Remove it and rerun, or call {launcher} directly.")
+            return
+        link.symlink_to(launcher)
+    except OSError as exc:
+        print(f"[CLI] Could not link the global command: {exc}")
+        print(f"      Run it directly instead: {launcher}")
+        return
+
+    print(f"[CLI] Global command available as `context-layer` via {link}")
+    path_dirs = {Path(p).expanduser() for p in os.environ.get("PATH", "").split(os.pathsep) if p}
+    if bin_dir not in path_dirs:
+        print(f"      {bin_dir} is not on PATH; add it in your shell profile:")
+        print('      export PATH="$HOME/.local/bin:$PATH"')
+
+
+def install_windows_cli(venv_python: Path) -> None:
+    """Expose the installed CLI globally for this Windows user."""
     import winreg
 
     launcher = venv_python.parent / "context-layer.exe"
@@ -68,28 +105,38 @@ def main() -> int:
     # 2. venv
     venv_py = venv_python_path(ROOT)
     if not venv_py.exists():
-        print("[1/4] Creating venv...")
+        print("[1/6] Creating venv...")
         subprocess.run([sys.executable, "-m", "venv", str(ROOT / "venv")], check=True)
     else:
-        print("[1/4] venv exists, skipping")
+        print("[1/6] venv exists, skipping")
 
     # 3. deps
-    print("[2/4] Installing dependencies...")
+    print("[2/6] Installing dependencies...")
     subprocess.run(
         [str(venv_py), "-m", "pip", "install", "-e", str(ROOT)],
         check=True,
     )
 
     # 4. Global command shim
-    print("[3/5] Registering the context-layer command...")
-    install_windows_cli(venv_py)
+    print("[3/6] Registering the context-layer command...")
+    install_cli(venv_py)
 
-    # 5. platform configs + identity (run from ROOT so cwd is correct)
-    print("[4/5] Writing platform MCP configs + identity...")
+    # 5. platform configs + identity (run from ROOT so cwd is correct); also starts SurrealDB
+    print("[4/6] Writing platform MCP configs + identity...")
     subprocess.run([str(venv_py), str(ROOT / "setup_mcp.py")], cwd=str(ROOT), check=True)
 
-    # 6. Report setup readiness without making diagnostics failure abort setup.
-    print("[5/5] Checking database, migrations, embedding model, and MCP readiness...")
+    # 6. Apply the schema now so a fresh install doesn't report pending migrations.
+    print("[5/6] Applying database migrations...")
+    migrations = subprocess.run(
+        [str(venv_py), str(ROOT / "scripts" / "run_migrations.py")],
+        cwd=str(ROOT),
+        check=False,
+    )
+    if migrations.returncode != 0:
+        print("Migrations did not complete; start_mcp.py retries them on server startup.")
+
+    # 7. Report setup readiness without making diagnostics failure abort setup.
+    print("[6/6] Checking database, migrations, embedding model, and MCP readiness...")
     diagnostics = subprocess.run(
         [str(venv_py), str(ROOT / "scripts" / "diagnostics.py")],
         cwd=str(ROOT),
