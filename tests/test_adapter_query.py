@@ -7,11 +7,11 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-os.environ["SURREAL_URL"] = "ws://127.0.0.1:8010"
-os.environ["SURREAL_NS"] = "dev"
-os.environ["SURREAL_DB"] = "context_layer"
-os.environ["SURREAL_USER"] = "root"
-os.environ["SURREAL_PASS"] = "root"
+os.environ.setdefault("SURREAL_URL", "ws://127.0.0.1:8010")
+os.environ.setdefault("SURREAL_NS", "dev")
+os.environ.setdefault("SURREAL_DB", "context_layer")
+os.environ.setdefault("SURREAL_USER", "root")
+os.environ.setdefault("SURREAL_PASS", "root")
 
 import context_layer as cl
 

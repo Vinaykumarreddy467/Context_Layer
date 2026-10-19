@@ -49,3 +49,9 @@ CONTEXT.md
 # Generated client configs (created by setup_mcp.py)
 .opencode/
 copilot-hooks.json
+# Per-machine client configs with absolute paths (regenerate with `context-layer init`).
+# .context-layer.json stays tracked: it is the project identity.
+.claude/settings.json
+.codex/hooks.json
+.cursor/mcp.json
+opencode.json

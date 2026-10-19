@@ -256,9 +256,22 @@ def write_codex_hooks(project_root: Path):
 
     normalized_command = normalize_cmd(command)
 
+    def is_stale_context_layer(hook: dict) -> bool:
+        # A Context Layer hook from another checkout or OS (e.g. a committed
+        # Windows venv path) would fail to launch here, so drop it.
+        cmd = normalize_cmd(str(hook.get("command", "")))
+        return cmd.rstrip().endswith("adapters/codex/hook.py") and cmd != normalized_command
+
     for event, matcher in (("SessionStart", "startup|resume|compact"),
                            ("PreCompact", ".*"), ("SessionEnd", None)):
-        groups = hooks.setdefault(event, [])
+        groups = []
+        for group in hooks.get(event, []):
+            kept = [h for h in group.get("hooks", []) if not is_stale_context_layer(h)]
+            if kept:
+                groups.append({**group, "hooks": kept})
+            elif not group.get("hooks"):
+                groups.append(group)
+        hooks[event] = groups
         # Check if a Context Layer hook already exists for this event
         has_context_layer = any(
             normalize_cmd(str(group.get("hooks", [{}])[0].get("command", ""))) == normalized_command
@@ -317,9 +330,12 @@ def ensure_identity(project_root: Path, slug: str):
                 print(f"  [OK] existing slug: {current}")
         except Exception:
             pass
-    from context_layer.project_identity import init_project_identity
-    final = init_project_identity(str(project_root), slug or existing_slug or project_root.name)
-    print(f"  [OK] .context-layer.json -> slug: {final}")
+    final = slug or existing_slug or project_root.name
+    if final != existing_slug:
+        # Rewriting an unchanged identity would only churn its "created" timestamp.
+        from context_layer.project_identity import init_project_identity
+        final = init_project_identity(str(project_root), final)
+        print(f"  [OK] .context-layer.json -> slug: {final}")
 
     # Update .mcp/config.json with the resolved slug
     cfg_file = project_root / ".mcp" / "config.json"
