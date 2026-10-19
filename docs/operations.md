@@ -33,3 +33,7 @@ Logs go to stderr and `data/logs/context-layer.log` (5 MB x 3). `CONTEXT_LAYER_L
 ## Least-privilege database user
 
 `python scripts/create_app_user.py --write-env` creates a database-level user, switches `.env` to it, and keeps root only in `SURREAL_ROOT_USER`/`SURREAL_ROOT_PASS`. The test suite needs root, since it creates and drops throwaway databases.
+
+## Reproducible installs
+
+`constraints.txt` holds the dependency versions the tests ran against. For an exact install: `pip install -c constraints.txt -e .`.

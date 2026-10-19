@@ -1,4 +1,5 @@
-surrealdb>=3.0.0b8
+surrealdb>=3.0.0b10,<3.1
 mcp[cli]>=1.0,<2
-anthropic>=0.40
-fastembed>=0.7
+anthropic>=1.15,<2
+pydantic>=2,<3
+fastembed>=0.7,<1
