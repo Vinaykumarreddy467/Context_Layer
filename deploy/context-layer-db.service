@@ -1,0 +1,15 @@
+# systemd user unit: keeps the local SurrealDB running across logins/crashes.
+#   cp deploy/context-layer-db.service ~/.config/systemd/user/
+#   sed -i "s|@CHECKOUT@|$PWD|g" ~/.config/systemd/user/context-layer-db.service
+#   systemctl --user daemon-reload && systemctl --user enable --now context-layer-db
+[Unit]
+Description=Context Layer SurrealDB
+
+[Service]
+Type=simple
+ExecStart=@CHECKOUT@/venv/bin/python @CHECKOUT@/scripts/start_db.py --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

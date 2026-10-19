@@ -1,0 +1,11 @@
+# Daily backup. Install next to context-layer-backup.service, then:
+#   systemctl --user enable --now context-layer-backup.timer
+[Unit]
+Description=Daily Context Layer backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

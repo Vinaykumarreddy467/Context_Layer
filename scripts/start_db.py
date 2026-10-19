@@ -51,6 +51,14 @@ def main() -> int:
               "(or SURREAL_ROOT_PASS when SURREAL_USER is an app user).", file=sys.stderr)
         return 1
 
+    if "--foreground" in sys.argv:
+        # For service managers (systemd/launchd): run in the foreground so the
+        # manager supervises and restarts the database itself.
+        DB_DIR.parent.mkdir(parents=True, exist_ok=True)
+        return subprocess.call(
+            ["surreal", "start", "--username", SURREAL_ROOT_USER, "--password", SURREAL_ROOT_PASS,
+             "--bind", "127.0.0.1:8010", f"rocksdb://{DB_DIR}"])
+
     if _db_reachable():
         print("SurrealDB already running")
         return 0

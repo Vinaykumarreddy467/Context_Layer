@@ -1,0 +1,35 @@
+# SurrealDB + the Context Layer HTTP API.
+#   cp .env.example .env   # set SURREAL_PASS and CONTEXT_LAYER_API_KEY
+#   docker compose up -d
+# The API needs CONTEXT_LAYER_API_KEY because it listens on all interfaces
+# inside the container (it refuses to start otherwise).
+services:
+  surrealdb:
+    image: surrealdb/surrealdb:v3.2.1
+    command: start --user root --pass ${SURREAL_PASS:?set SURREAL_PASS in .env} --bind 0.0.0.0:8000 rocksdb:/data/handoffs.db
+    user: root
+    volumes:
+      - surreal-data:/data
+    ports:
+      - "127.0.0.1:8010:8000"   # same port the local tools use
+    restart: unless-stopped
+
+  api:
+    build: .
+    depends_on:
+      - surrealdb
+    environment:
+      SURREAL_URL: ws://surrealdb:8000
+      SURREAL_NS: ${SURREAL_NS:-dev}
+      SURREAL_DB: ${SURREAL_DB:-context_layer}
+      SURREAL_USER: ${SURREAL_USER:-root}
+      SURREAL_PASS: ${SURREAL_PASS}
+      SURREAL_AUTH_LEVEL: ${SURREAL_AUTH_LEVEL:-root}
+      CONTEXT_LAYER_API_KEY: ${CONTEXT_LAYER_API_KEY:?set CONTEXT_LAYER_API_KEY in .env}
+      CONTEXT_LAYER_CORS_ORIGINS: ${CONTEXT_LAYER_CORS_ORIGINS:-}
+    ports:
+      - "127.0.0.1:8123:8123"
+    restart: unless-stopped
+
+volumes:
+  surreal-data:

@@ -1,0 +1,6 @@
+[Unit]
+Description=Context Layer database backup
+
+[Service]
+Type=oneshot
+ExecStart=@CHECKOUT@/venv/bin/python @CHECKOUT@/scripts/backup_db.py
