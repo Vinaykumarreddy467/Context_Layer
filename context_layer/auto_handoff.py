@@ -11,7 +11,6 @@ Two extraction paths:
 Requires: pip install anthropic  (only for the Claude path)
 """
 
-import json
 import logging
 import os
 import re
@@ -22,20 +21,28 @@ import context_layer as cl
 _client = None
 logger = logging.getLogger("context_layer.auto_handoff")
 
+# Bounded so a slow or unreachable API can't stall a client's hook; on any
+# failure summarize_and_store falls back to local extraction.
+CLAUDE_TIMEOUT_SECONDS = float(os.environ.get("CONTEXT_LAYER_CLAUDE_TIMEOUT", "60"))
+CLAUDE_MAX_RETRIES = int(os.environ.get("CONTEXT_LAYER_CLAUDE_MAX_RETRIES", "2"))
+CLAUDE_MAX_TOKENS = 4096
+
 
 def _get_client():
-    """Lazy Anthropic client so importing this module works without ANTHROPIC_API_KEY."""
+    """Lazy async Anthropic client so importing this module works without ANTHROPIC_API_KEY."""
     global _client
     if _client is None:
-        from anthropic import Anthropic
-        _client = Anthropic()  # reads ANTHROPIC_API_KEY from env automatically
+        from anthropic import AsyncAnthropic
+        _client = AsyncAnthropic(  # reads ANTHROPIC_API_KEY from env automatically
+            timeout=CLAUDE_TIMEOUT_SECONDS, max_retries=CLAUDE_MAX_RETRIES)
     return _client
+
 
 EXTRACTION_PROMPT = """You are extracting a structured handoff from a raw \
 conversation transcript, so a future AI session can resume this work \
 without re-reading everything.
 
-Respond with ONLY a JSON object (no markdown, no preamble, no code fences) \
+Respond with a JSON object \
 matching this exact shape:
 {
   "decisions": [{"text": "...", "rationale": "..."}],
@@ -198,21 +205,33 @@ async def summarize_and_store(
 
 
 async def _extract_with_claude(transcript: str) -> dict:
-    """Claude-based extraction (used only when ANTHROPIC_API_KEY is set)."""
-    # Use a valid, current model; can be overridden via env
+    """Claude-based extraction (used only when ANTHROPIC_API_KEY is set).
+
+    Uses structured outputs, so the reply is schema-valid JSON and no
+    fence-stripping or JSON repair is needed.
+    """
+    from pydantic import BaseModel
+
+    class Decision(BaseModel):
+        text: str
+        rationale: str
+
+    class Extraction(BaseModel):
+        decisions: list[Decision]
+        next_steps: list[str]
+        summary: str
+
     model = os.environ.get("CONTEXT_LAYER_CLAUDE_MODEL", "claude-opus-5-5")
-    response = _get_client().messages.create(
+    response = await _get_client().messages.parse(
         model=model,
-        max_tokens=1024,
+        max_tokens=CLAUDE_MAX_TOKENS,
+        # Extraction is routine; low effort keeps latency and cost down.
+        output_config={"effort": "low"},
+        output_format=Extraction,
         messages=[{"role": "user", "content": EXTRACTION_PROMPT + transcript}],
     )
-
-    raw_text = response.content[0].text.strip()
-    # Defensively strip code fences in case the model adds them anyway
-    if raw_text.startswith("```"):
-        raw_text = raw_text.split("```")[1]
-        if raw_text.startswith("json"):
-            raw_text = raw_text[4:]
-        raw_text = raw_text.strip()
-
-    return json.loads(raw_text)
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined to process this transcript (stop_reason=refusal)")
+    if response.parsed_output is None:
+        raise RuntimeError(f"no structured output returned (stop_reason={response.stop_reason})")
+    return response.parsed_output.model_dump()
