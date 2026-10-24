@@ -17,10 +17,11 @@ Copy `.env.example` to `.env` in the Context Layer checkout. Existing process en
 | `CONTEXT_LAYER_TENANT_PREFIX` | Empty | Prefix for namespace separation. This is not an authorization boundary. |
 | `CONTEXT_LAYER_TASK_SLUG` | Unset | Explicit project identity override. |
 | `ANTHROPIC_API_KEY` | Unset | Enables Claude-based extraction in the automatic handoff path; without it, local rule-based extraction is used. |
-| `CONTEXT_LAYER_CLAUDE_MODEL` | `claude-3-5-sonnet-20241022` | Model name for the optional Claude extraction path. |
+| `CONTEXT_LAYER_CLAUDE_MODEL` | `claude-opus-5-5` | Model name for the optional Claude extraction path. |
 | `SKILLS_DIRS` | Empty | OS path-separated directories searched for skill files. |
+| `FASTEMBED_CACHE_PATH` | `data/models` in the checkout | Where the embedding model is stored. |
 
-The embedding model is currently `BAAI/bge-small-en-v1.5` via FastEmbed. It is not configured by an environment variable. The model may need to download once; diagnostics do not download it unless explicitly requested.
+The embedding model is currently `BAAI/bge-small-en-v1.5` via FastEmbed. It is not configured by an environment variable. The model downloads once into `data/models` (FastEmbed's own default is a temp folder that many systems clear at boot). The MCP server loads it in the background after it starts, so the first tool call that needs embeddings may wait for it. Diagnostics do not download it unless explicitly requested.
 
 ## Project identity
 

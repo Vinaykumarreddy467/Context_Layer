@@ -13,7 +13,9 @@ RUN pip install --no-cache-dir . \
     && useradd --create-home app
 USER app
 # Download the embedding model at build time so the container starts offline.
-RUN python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')"
+# The installed package can't write next to itself, so keep the model in the app's home.
+ENV FASTEMBED_CACHE_PATH=/home/app/models
+RUN python -c "from context_layer.core import _load_embedder; _load_embedder()"
 
 ENV CONTEXT_LAYER_LOG_FILE=-
 EXPOSE 8123

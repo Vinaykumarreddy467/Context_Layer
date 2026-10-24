@@ -40,6 +40,11 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      # Runs the JS hooks and the TypeScript OpenCode plugin test (type stripping).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
 

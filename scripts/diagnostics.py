@@ -156,10 +156,13 @@ async def _check_database_and_migrations(env: dict[str, str]) -> tuple[dict, dic
 
 def _check_embedding(python_executable: str, timeout: int, download_model: bool, env: dict[str, str]) -> dict:
     local_only = not download_model
+    # Probe the same cache directory the server uses (context_layer.core).
     probe_code = (
         "import json; "
         "from fastembed import TextEmbedding; "
-        f"model = TextEmbedding(model_name={EMBEDDING_MODEL!r}, local_files_only={local_only!r}); "
+        "from context_layer.core import embedding_cache_dir; "
+        f"model = TextEmbedding(model_name={EMBEDDING_MODEL!r}, "
+        f"cache_dir=str(embedding_cache_dir()), local_files_only={local_only!r}); "
         "vector = next(model.embed(['context layer readiness check'])); "
         "print(json.dumps({'dimensions': len(vector)}))"
     )

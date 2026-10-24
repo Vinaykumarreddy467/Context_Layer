@@ -11,8 +11,10 @@ import hashlib
 import hmac
 import os
 import re
+import threading
 import weakref
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from surrealdb import AsyncSurreal
@@ -47,46 +49,44 @@ TENANT_PREFIX = os.environ.get("CONTEXT_LAYER_TENANT_PREFIX", "")
 API_KEY = os.environ.get("CONTEXT_LAYER_API_KEY", "")
 
 # Local embedding model (fastembed, ONNX, offline, no API key).
-# 384-dim vectors matching the HNSW index in context-layer-queries.surql.
+# 384-dim vectors matching the HNSW index in sql/migrations/0001_initial_schema.surql.
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+ROOT = Path(__file__).resolve().parent.parent
+
 _embedder = None
-_embedder_loading = False
-_embedder_ready = asyncio.Event()
+_embedder_lock = threading.Lock()
+
+
+def embedding_cache_dir() -> Path:
+    """Where the embedding model is stored: FASTEMBED_CACHE_PATH, else <checkout>/data/models.
+
+    fastembed's own default is <tmp>/fastembed_cache, which many Linux systems
+    clear at boot, so the model was downloaded again after every restart.
+    """
+    configured = os.environ.get("FASTEMBED_CACHE_PATH")
+    return Path(configured).expanduser() if configured else ROOT / "data" / "models"
+
+
+def _load_embedder():
+    """Load the embedding model once per process, downloading it on first use. Thread-safe."""
+    global _embedder
+    with _embedder_lock:
+        if _embedder is None:
+            from fastembed import TextEmbedding
+            _embedder = TextEmbedding(
+                model_name=EMBEDDING_MODEL, cache_dir=str(embedding_cache_dir()))
+    return _embedder
+
 
 async def _ensure_embedder_loaded():
-    """Load embedder in background thread to avoid blocking event loop."""
-    global _embedder, _embedder_loading
-    if _embedder is not None:
-        return
-    if _embedder_loading:
-        await _embedder_ready.wait()
-        return
-    _embedder_loading = True
-    _embedder_ready.clear()
-    try:
-        from fastembed import TextEmbedding
-        # Run in thread pool to avoid blocking
-        loop = asyncio.get_event_loop()
-        _embedder = await loop.run_in_executor(
-            None, lambda: TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
-        )
-    except Exception:
-        # Reset loading flag so future calls can retry
-        _embedder_loading = False
-        raise
-    finally:
-        # Always wake waiters: on success they see _embedder set; on
-        # failure they fall through to _get_embedder() which raises.
-        _embedder_ready.set()
+    """Load the embedding model in a worker thread so the event loop keeps running."""
+    if _embedder is None:
+        await asyncio.to_thread(_load_embedder)
 
 
 def _get_embedder():
-    """Get embedder, loading synchronously if not ready (fallback)."""
-    global _embedder
-    if _embedder is None:
-        # Synchronous fallback - should only happen if called before async init
-        from fastembed import TextEmbedding
-        _embedder = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
-    return _embedder
+    """The embedding model, loading it synchronously if it isn't loaded yet."""
+    return _embedder if _embedder is not None else _load_embedder()
 
 
 def _embed(text: str) -> list[float]:
@@ -95,9 +95,8 @@ def _embed(text: str) -> list[float]:
 
 
 async def _embed_async(text: str) -> list[float]:
-    """Async version that ensures embedder is loaded without blocking."""
-    await _ensure_embedder_loaded()
-    return list(_get_embedder().embed([text]))[0].tolist()
+    """_embed in a worker thread: loading and inference never block the event loop."""
+    return await asyncio.to_thread(_embed, text)
 
 
 def _to_record_id(s: str) -> RecordID:
@@ -246,20 +245,32 @@ _FILE_EXT = (
     r"yaml|yml|toml|md|html|css|scss|sh|ps1|bat|tf|vue|svelte|ipynb|txt|ini|"
     r"cfg|lock|mod|sum|xml|proto|graphql|surql|env"
 )
-# A path must not be embedded in another word or URL path segment.
+# A path must not be embedded in another word or URL path segment, and the
+# extension must end the name (so "settings.json" is not cut to "settings.js").
 # Second alternative: Windows absolute paths (C:\...\file.py) — the
 # lookbehind in the first branch would reject them (segment preceded by \).
 _FILE_RE = re.compile(
-    r"(?<![\w/\\])(?:[\w./\\-]+\.(?:" + _FILE_EXT + r"))(?::\d+(?:-\d+)?)?"
-    r"|(?<![A-Za-z])[A-Za-z]:[\\/][\w./\\-]*\.(?:" + _FILE_EXT + r")(?::\d+(?:-\d+)?)?",
+    r"(?<![\w/\\])(?:[\w./\\-]+\.(?:" + _FILE_EXT + r"))(?![\w-])(?::\d+(?:-\d+)?)?"
+    r"|(?<![A-Za-z])[A-Za-z]:[\\/][\w./\\-]*\.(?:" + _FILE_EXT + r")(?![\w-])(?::\d+(?:-\d+)?)?",
     re.I,
 )
+# Library names that look like files when mentioned without a path.
+_NOT_FILES = {
+    "alpine.js", "chart.js", "d3.js", "ember.js", "express.js", "nest.js", "next.js",
+    "node.js", "nuxt.js", "react.js", "solid.js", "three.js", "vue.js",
+}
 # Match issue refs but not inside URLs - negative lookbehind for / or :
 _REF_RE = re.compile(
     r"(?<![\w/:])(?:#\d+|(?:[A-Z][A-Z0-9]{1,9}-\d+)|(?:GH|PR)-?\d+)(?![\w-])"
 )
+# PREFIX-123 names that are standards, encodings or models rather than tickets.
+_NOT_TICKET_PREFIXES = {
+    "AES", "CP", "ECMA", "ES", "GPT", "HTTP", "IPV", "ISO", "MD", "RSA", "SHA", "SSL",
+    "TLS", "UTF",
+}
 _URL_REF_RE = re.compile(r"https?://[^\s)]+/(?:issues|pull|merge_requests)/\d+")
 _TRAIL = ".,;:!?)]}>\"'"
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
 
 
 def extract_files_refs(*texts: str) -> tuple[list[str], list[str]]:
@@ -272,11 +283,16 @@ def extract_files_refs(*texts: str) -> tuple[list[str], list[str]]:
     blob = "\n".join(t for t in texts if t)
     files, refs = [], []
     for m in _FILE_RE.finditer(blob):
-        f = m.group(0).rstrip(_TRAIL)
+        # Collapse JSON-escaped separators: C:\\repo\\a.py -> C:\repo\a.py
+        f = re.sub(r"\\{2,}", r"\\", m.group(0).rstrip(_TRAIL))
+        if not re.search(r"[\\/]", f) and f.lower() in _NOT_FILES:
+            continue
         if f not in files and _FILE_RE.fullmatch(f):
             files.append(f)
     for m in _REF_RE.finditer(blob):
         r = m.group(0)
+        if r.partition("-")[0] in _NOT_TICKET_PREFIXES:
+            continue
         if r not in refs:
             refs.append(r)
     for m in _URL_REF_RE.finditer(blob):
@@ -298,8 +314,17 @@ except ModuleNotFoundError as exc:
 if tiktoken is not None:
     # Errors from a broken install or unavailable encoding should surface;
     # only the optional package being absent uses the estimate fallback.
-    _enc = tiktoken.get_encoding("cl100k_base")
+    # The encoding loads on first use, not at import: it may need a download.
+    _enc = None
+
     def _count_tokens(text: str) -> int:
+        global _enc
+        if _enc is None:
+            # tiktoken also defaults to a temp folder that is cleared at boot,
+            # which would mean a download (or, offline, a failure) every restart.
+            if not (os.environ.get("TIKTOKEN_CACHE_DIR") or os.environ.get("DATA_GYM_CACHE_DIR")):
+                os.environ["TIKTOKEN_CACHE_DIR"] = str(embedding_cache_dir() / "tiktoken")
+            _enc = tiktoken.get_encoding("cl100k_base")
         return len(_enc.encode(text))
 else:
     # tiktoken is optional; use a rough estimate when it is not installed.
@@ -312,21 +337,27 @@ def _estimate_tokens(text: str) -> int:
     return _count_tokens(text)
 
 
-def _truncate_to_tokens(text: str, max_tokens: int) -> str:
-    """Truncate text to roughly max_tokens, preferring to keep the end."""
+def _truncate_to_tokens(text: str, max_tokens: int, *, keep: str = "end") -> str:
+    """Truncate text to roughly max_tokens, keeping its end (default) or its start."""
     if _estimate_tokens(text) <= max_tokens:
         return text
+
+    def piece(n: int) -> str:
+        return text[-n:] if keep == "end" else text[:n]
+
     # Binary search for the truncation point
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if _estimate_tokens(text[-mid:]) <= max_tokens:
+        if _estimate_tokens(piece(mid)) <= max_tokens:
             lo = mid
         else:
             hi = mid - 1
     if lo == 0:
         return "[truncated]"
-    return "...[truncated]...\n" + text[-lo:]
+    if keep == "end":
+        return "...[truncated]...\n" + piece(lo)
+    return piece(lo) + "\n...[truncated]..."
 
 
 def _fmt_decisions(decisions) -> str:
@@ -338,6 +369,44 @@ def _fmt_decisions(decisions) -> str:
 
 def _fmt_steps(steps) -> str:
     return "\n".join(f"- {s}" for s in (steps or []))
+
+
+def _latest_handoff_section(latest: dict, budget: int) -> str:
+    """Markdown for the latest handoff, within roughly budget tokens.
+
+    The summary, decisions, next steps, files and refs come first and are cut
+    only if they alone exceed the budget; the raw content gets what is left.
+    Auto-captured handoffs store summary + separator + transcript, so only the
+    transcript's most recent part is kept; other raw content keeps its start.
+    """
+    raw = latest.get("raw_content") or ""
+    summary_part, separator, transcript = raw.partition(HANDOFF_CONTENT_SEPARATOR)
+    summary = (latest.get("summary") or (summary_part if separator else "")).strip()
+    lines = [
+        f"# Latest Handoff ({latest['id']})",
+        f"## Task: {latest['task_slug']} | Branch: {latest.get('git_branch') or 'unknown'}"
+        f" | Status: {latest['status']}",
+    ]
+    if summary:
+        lines += ["## Summary", summary]
+    lines += [
+        "## Decisions", _fmt_decisions(latest.get("decisions", [])),
+        "## Next Steps", _fmt_steps(latest.get("next_steps", [])),
+    ]
+    if latest.get("files"):
+        lines += ["## Files", "\n".join(f"- {f}" for f in latest["files"])]
+    if latest.get("refs"):
+        lines += ["## Refs", "\n".join(f"- {r}" for r in latest["refs"])]
+    content = _truncate_to_tokens("\n".join(lines), budget, keep="start")
+
+    if separator:
+        title, body, keep = "## Recent Transcript", transcript.strip(), "end"
+    else:
+        title, body, keep = "## Raw Content", raw.strip(), "start"
+    room = budget - _estimate_tokens(content) - _estimate_tokens(title) - 2
+    if body and room >= 50:
+        content += f"\n{title}\n" + _truncate_to_tokens(body, room, keep=keep)
+    return content
 
 
 async def assemble_context(
@@ -377,20 +446,7 @@ async def assemble_context(
         
         # Section 1: Latest handoff (highest priority, gets ~40% of budget)
         latest_budget = int(max_tokens * 0.4)
-        extra = ""
-        if latest.get("files"):
-            extra += "## Files\n" + "\n".join(f"- {f}" for f in latest["files"]) + "\n"
-        if latest.get("refs"):
-            extra += "## Refs\n" + "\n".join(f"- {r}" for r in latest["refs"]) + "\n"
-        latest_content = f"""# Latest Handoff ({latest['id']})
-## Task: {latest['task_slug']} | Branch: {latest.get('git_branch') or 'unknown'} | Status: {latest['status']}
-## Decisions
-{_fmt_decisions(latest.get('decisions', []))}
-## Next Steps
-{_fmt_steps(latest.get('next_steps', []))}
-{extra}## Raw Content
-{latest.get('raw_content', '')}"""
-        latest_truncated = _truncate_to_tokens(latest_content, latest_budget)
+        latest_truncated = _latest_handoff_section(latest, latest_budget)
         sections.append({
             "name": "latest_handoff",
             "priority": 1,
@@ -638,8 +694,8 @@ async def semantic_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Semantic (vector) search across handoff content, using the HNSW index."""
+    vector = await _embed_async(query)
     async with _db() as db:
-        vector = _embed(query)
         # Clamp limit to reasonable range for KNN literal
         k = max(1, min(int(limit), 100))
         if task_slug:
@@ -667,8 +723,8 @@ async def hybrid_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Hybrid search: BM25 full-text + vector semantic, fused with reciprocal rank fusion (search::rrf)."""
+    vector = await _embed_async(query)
     async with _db() as db:
-        vector = _embed(query)
         pool = max(limit * 4, 10)  # candidate pool per leg; rrf re-ranks
         k = int(pool)  # <|K, EF|> requires a literal integer, not a param
         # Clamp limit to reasonable range
@@ -708,18 +764,35 @@ async def hybrid_search_handoffs(
         return fused[:limit]
 
 
+def _file_matches(stored: str, query: str) -> bool:
+    """Whether a stored file reference is query itself or ends with it as whole path segments.
+
+    Ignores :line suffixes and treats / and \\ alike, so 'auth.py' matches
+    'src/auth.py:42' and 'src\\auth.py' but not 'oauth.py'.
+    """
+    stored = _LINE_SUFFIX_RE.sub("", stored).replace("\\", "/")
+    query = _LINE_SUFFIX_RE.sub("", query.strip()).replace("\\", "/").strip("/")
+    return bool(query) and (stored == query or stored.endswith("/" + query))
+
+
 async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
     """Find handoffs referencing a file path: exact match or path suffix
     (e.g. 'auth.py' matches 'src/auth.py'). Answers 'which handoffs touched
     this file'."""
+    name = re.split(r"[\\/]", _LINE_SUFFIX_RE.sub("", path.strip()))[-1]
+    if not name:
+        return []
     async with _db() as db:
+        # The substring test narrows the candidates; _file_matches decides.
         result = await db.query(
             "SELECT id, task_slug, git_branch, timestamp, files, refs FROM handoff "
-            "WHERE files != NONE AND string::contains(array::join(files, ' '), $path) "
-            "ORDER BY timestamp DESC LIMIT $limit;",
-            {"path": path, "limit": limit},
+            "WHERE files != NONE AND string::contains(array::join(files, ' '), $name) "
+            "ORDER BY timestamp DESC;",
+            {"name": name},
         )
-        return result[0] if result else []
+    rows = result[0] if result else []
+    matches = [r for r in rows if any(_file_matches(f, path) for f in r.get("files") or [])]
+    return matches[:max(0, limit)]
 
 
 async def get_handoff_lineage(handoff_id: str) -> dict:

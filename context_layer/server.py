@@ -12,6 +12,7 @@ import os
 import time
 import shutil
 import socket
+import threading
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
@@ -555,19 +556,27 @@ def main() -> int:
         return 1
     log.info("SurrealDB and migrations are ready")
 
-    try:
-        # Warm the embedding model before MCP starts serving stdio requests.
-        import asyncio
-        asyncio.run(cl._ensure_embedder_loaded())
-    except Exception as exc:
-        log.error("could not load the embedding model (%s: %s); run "
-                  "`python scripts/diagnostics.py` for details.", type(exc).__name__, exc)
-        return 1
+    # Loading the embedding model (and downloading it on first use) can take
+    # longer than an MCP client waits for the handshake, so it loads in the
+    # background while the server starts answering. Tools that need it wait.
+    threading.Thread(target=_warm_embedder, name="embedder-warmup", daemon=True).start()
 
     log.info("MCP is ready and waiting for a client over stdio (this terminal is not "
              "an interactive prompt; connect an MCP client or press Ctrl+C to stop)")
     mcp.run()
     return 0
+
+
+def _warm_embedder() -> None:
+    start = time.perf_counter()
+    try:
+        cl.core._load_embedder()
+    except Exception as exc:
+        log.error("could not load the embedding model (%s: %s); saving handoffs and semantic "
+                  "search will fail until it loads. Run `python scripts/diagnostics.py` for "
+                  "details.", type(exc).__name__, exc)
+    else:
+        log.info("embedding model ready after %.1f s", time.perf_counter() - start)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 """
 Small helper invoked by the OpenCode TypeScript plugin
-(compaction-plugin.ts) via shell-out. Resolves the task_slug from the
-project directory (via project_identity), reads the transcript from the
-CONTEXT_LAYER_TRANSCRIPT env var, then reuses the same auto_handoff
-engine every other adapter uses.
+(context-layer-plugin.ts) before compaction. Resolves the task_slug from the
+project directory (via project_identity), reads the transcript from
+--transcript-file (or the CONTEXT_LAYER_TRANSCRIPT env var, for small
+transcripts), then reuses the same auto_handoff engine every other adapter uses.
 
 Usage (called by the plugin, not normally run by hand):
-    python save_before_compact.py [--cwd <project-dir>]
+    python save_before_compact.py [--cwd <project-dir>] [--transcript-file <path>]
 """
 
 import argparse
@@ -47,14 +47,23 @@ async def _latest_handoff_id(task_slug: str) -> str | None:
         await db.close()
 
 
+def _read_transcript(transcript_file: str | None) -> str:
+    """The transcript from --transcript-file, else from CONTEXT_LAYER_TRANSCRIPT."""
+    if transcript_file:
+        return Path(transcript_file).read_text(encoding="utf-8").strip()
+    return os.environ.get("CONTEXT_LAYER_TRANSCRIPT", "").strip()
+
+
 async def main():
     parser = argparse.ArgumentParser(prog="save_before_compact.py")
     parser.add_argument("--cwd", default=os.getcwd(),
                         help="project directory to resolve the task_slug from")
+    parser.add_argument("--transcript-file",
+                        help="file holding the transcript (preferred over the env var)")
     args = parser.parse_args()
 
     task_slug = project_identity.resolve_task_slug(args.cwd)
-    transcript = os.environ.get("CONTEXT_LAYER_TRANSCRIPT", "").strip()
+    transcript = _read_transcript(args.transcript_file)
     session_id = os.environ.get("CONTEXT_LAYER_SESSION_ID", "").strip() or None
     git_branch = _git_branch(args.cwd)
 

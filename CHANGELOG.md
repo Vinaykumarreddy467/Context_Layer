@@ -19,3 +19,7 @@
 ### Fixed
 - Migrations 0001/0002 no longer force `dev/context_layer`.
 - Codex/Claude Code PreCompact and SessionEnd handoff saves.
+- MCP connect timeouts after a reboot: the embedding model is kept in `data/models` instead of a temp folder, and loads in the background after the server answers the client.
+- Session-start context kept only the end of the transcript and dropped the summary, decisions and next steps; now those come first and only the transcript is trimmed.
+- OpenCode plugin never saved anything: it listens on the `event` hook for `session.idle`, reads messages with the SDK's real call shape, and passes the transcript in a temp file instead of an environment variable. The superseded `adapters/opencode/compaction-plugin.ts` is removed.
+- File extraction cut `.json`/`.tsx`/`.jsonc` to `.js`/`.ts`, counted library names like `Next.js` as files and `SHA-256`/`UTF-8` as issue refs; `find_handoffs_by_file("auth.py")` no longer matches `oauth.py`.
