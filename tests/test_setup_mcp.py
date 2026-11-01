@@ -106,12 +106,19 @@ def test_write_claude_code_fresh_project(tmp_path):
     settings = _read(tmp_path / ".claude" / "settings.json")
     assert "mcpServers" not in settings
     assert settings["enabledMcpjsonServers"] == ["context-layer"]
-    expected = (f'"{setup_mcp.venv_python_path(setup_mcp.ROOT).as_posix()}" '
-                f'"{(setup_mcp.ROOT / "adapters" / "codex" / "hook.py").as_posix()}"')
-    for event in ("SessionStart", "PreCompact", "SessionEnd"):
+    python = setup_mcp.venv_python_path(setup_mcp.ROOT).as_posix()
+    expected = f'"{python}" "{(setup_mcp.ROOT / "adapters" / "codex" / "hook.py").as_posix()}"'
+    for event in ("SessionStart", "PreCompact", "PostCompact", "SessionEnd"):
         assert _hook_commands(settings, event) == [expected]
     assert settings["hooks"]["SessionStart"][0]["matcher"] == "startup|resume|clear|compact"
     assert "\\" not in expected
+
+    file_context = (f'"{python}" -S '
+                    f'"{(setup_mcp.ROOT / "adapters" / "codex" / "file_context.py").as_posix()}"')
+    assert settings["hooks"]["PreToolUse"] == [{
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [{"type": "command", "command": file_context, "timeout": 10}],
+    }]
 
 
 def test_write_claude_code_merges_existing_config(tmp_path):
@@ -133,7 +140,7 @@ def test_write_claude_code_merges_existing_config(tmp_path):
     assert settings["permissions"] == {"allow": ["Bash(ls)"]}
     assert "mcpServers" not in settings, "stale settings.json server entry must be removed"
     assert settings["enabledMcpjsonServers"] == ["other", "context-layer"]
-    for event in ("SessionStart", "PreCompact", "SessionEnd"):
+    for event in ("SessionStart", "PreCompact", "PostCompact", "SessionEnd", "PreToolUse"):
         assert len(_hook_commands(settings, event)) == 1
 
 

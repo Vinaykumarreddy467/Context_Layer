@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from surrealdb import AsyncSurreal
-from surrealdb.errors import NotAllowedError, TransportError
+from surrealdb.errors import NotAllowedError, NotFoundError, TransportError
 from surrealdb.data.types.record_id import RecordID
+
+from .paths import file_basename, file_matches
 
 # Separates the generated summary from captured transcript text in raw_content.
 HANDOFF_CONTENT_SEPARATOR = "\n\n===CONTEXT_LAYER_SUMMARY_TRANSCRIPT_SEPARATOR===\n\n"
@@ -270,7 +272,6 @@ _NOT_TICKET_PREFIXES = {
 }
 _URL_REF_RE = re.compile(r"https?://[^\s)]+/(?:issues|pull|merge_requests)/\d+")
 _TRAIL = ".,;:!?)]}>\"'"
-_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
 
 
 def extract_files_refs(*texts: str) -> tuple[list[str], list[str]]:
@@ -409,22 +410,41 @@ def _latest_handoff_section(latest: dict, budget: int) -> str:
     return content
 
 
+def _ledger_section(rows: list[dict], budget: int) -> str:
+    """Markdown for settled ledger entries (newest first), or "" when there are none."""
+    def lines(kind: str) -> list[str]:
+        return [f"- {r['text']}" + (f" -- {r['rationale']}" if r.get("rationale") else "")
+                for r in rows if r.get("kind") == kind and r.get("text")][:15]
+
+    decisions, dead_ends = lines("decision"), lines("dead_end")
+    if not (decisions or dead_ends):
+        return ""
+    parts = ["# Decision Ledger"]
+    if decisions:
+        parts += ["## Settled decisions (don't relitigate)", *decisions]
+    if dead_ends:
+        parts += ["## Dead ends and pitfalls (don't retry)", *dead_ends]
+    return _truncate_to_tokens("\n".join(parts), budget, keep="start")
+
+
 async def assemble_context(
     task_slug: str,
     max_tokens: int = 8000,
     include_lineage: bool = True,
     include_semantic: bool = True,
     semantic_query: Optional[str] = None,
+    include_ledger: bool = True,
 ) -> dict:
     """
     Assemble a prioritized context package for a task within a token budget.
     
     Priority order (highest first):
     1. Latest handoff (decisions, next_steps, raw_content)
-    2. Lineage chain (predecessor handoffs)
-    3. Semantic search results for semantic_query (or latest next_steps as query)
-    4. Related handoffs from same project (same git_branch)
-    
+    2. Decision ledger (settled decisions and dead ends for the task)
+    3. Lineage chain (predecessor handoffs)
+    4. Semantic search results for semantic_query (or latest next_steps as query)
+    5. Related handoffs from same project (same git_branch)
+
     Each section is truncated to fit within max_tokens.
     """
     async with _db() as db:
@@ -454,8 +474,32 @@ async def assemble_context(
             "content": latest_truncated,
         })
         remaining -= sections[-1]["tokens"]
-        
-        # Section 2: Lineage (if requested and budget allows)
+
+        # Section 2: Decision ledger (what was settled, what not to retry)
+        if include_ledger and remaining > 500:
+            ledger_budget = min(int(max_tokens * 0.2), remaining - 500)
+            try:
+                ledger_result = await db.query(
+                    "SELECT kind, text, rationale, updated_at FROM decision "
+                    "WHERE task_slug = $slug AND status = 'settled' "
+                    "ORDER BY updated_at DESC LIMIT 40;",
+                    {"slug": task_slug},
+                )
+            except NotFoundError:
+                # Hooks don't run migrations: until the MCP server applies 0005
+                # the table is missing, which must not cost the rest of the context.
+                ledger_result = []
+            ledger_content = _ledger_section(ledger_result[0] if ledger_result else [], ledger_budget)
+            if ledger_content:
+                sections.append({
+                    "name": "decision_ledger",
+                    "priority": 2,
+                    "tokens": _estimate_tokens(ledger_content),
+                    "content": ledger_content,
+                })
+                remaining -= sections[-1]["tokens"]
+
+        # Section 3: Lineage (if requested and budget allows)
         if include_lineage and remaining > 500:
             lineage_budget = min(int(max_tokens * 0.3), remaining - 500)
             backward = await db.query(
@@ -473,13 +517,13 @@ async def assemble_context(
                 lineage_truncated = _truncate_to_tokens(lineage_content, lineage_budget)
                 sections.append({
                     "name": "lineage",
-                    "priority": 2,
+                    "priority": 3,
                     "tokens": _estimate_tokens(lineage_truncated),
                     "content": lineage_truncated,
                 })
                 remaining -= sections[-1]["tokens"]
         
-        # Section 3: Related context via hybrid search (BM25 + vector, RRF-fused)
+        # Section 4: Related context via hybrid search (BM25 + vector, RRF-fused)
         if include_semantic and remaining > 500:
             semantic_budget = min(int(max_tokens * 0.2), remaining - 500)
             # Better fallback: use summary or raw_content excerpt instead of just task_slug
@@ -501,13 +545,13 @@ async def assemble_context(
                 semantic_truncated = _truncate_to_tokens(semantic_content, semantic_budget)
                 sections.append({
                     "name": "semantic_related",
-                    "priority": 3,
+                    "priority": 4,
                     "tokens": _estimate_tokens(semantic_truncated),
                     "content": semantic_truncated,
                 })
                 remaining -= sections[-1]["tokens"]
         
-        # Section 4: Same-branch handoffs (if budget allows and branch known)
+        # Section 5: Same-branch handoffs (if budget allows and branch known)
         if remaining > 500 and latest.get("git_branch"):
             branch_budget = min(int(max_tokens * 0.1), remaining - 500)
             branch_result = await db.query(
@@ -525,7 +569,7 @@ async def assemble_context(
                 branch_truncated = _truncate_to_tokens(branch_content, branch_budget)
                 sections.append({
                     "name": "same_branch",
-                    "priority": 4,
+                    "priority": 5,
                     "tokens": _estimate_tokens(branch_truncated),
                     "content": branch_truncated,
                 })
@@ -562,6 +606,7 @@ async def create_handoff(
     summary: str = "",
     *,
     platform_session_id: Optional[str] = None,
+    compacted: bool = False,
 ) -> dict:
     """Create a new handoff, optionally chained to a predecessor by id.
 
@@ -569,6 +614,9 @@ async def create_handoff(
     (e.g. Claude Code's session_id), stored purely as metadata for
     debugging/traceability. It is NOT a linking key -- task_slug is the
     only thing that links handoffs across platforms.
+
+    compacted: the content is a distilled summary (e.g. the client's own
+    compaction summary) rather than a captured transcript.
 
     Duplicate guard: hooks (PreCompact + SessionEnd) can fire twice with
     identical content. A handoff with the same task_slug AND the same
@@ -608,6 +656,7 @@ async def create_handoff(
             "files": files,
             "refs": refs,
             "content_hash": content_hash,
+            "compacted": compacted,
             "embedding": await _embed_async(raw_content),
             # timestamp omitted: schema default time::now() sets it
         }
@@ -764,26 +813,15 @@ async def hybrid_search_handoffs(
         return fused[:limit]
 
 
-def _file_matches(stored: str, query: str) -> bool:
-    """Whether a stored file reference is query itself or ends with it as whole path segments.
-
-    Ignores :line suffixes and treats / and \\ alike, so 'auth.py' matches
-    'src/auth.py:42' and 'src\\auth.py' but not 'oauth.py'.
-    """
-    stored = _LINE_SUFFIX_RE.sub("", stored).replace("\\", "/")
-    query = _LINE_SUFFIX_RE.sub("", query.strip()).replace("\\", "/").strip("/")
-    return bool(query) and (stored == query or stored.endswith("/" + query))
-
-
 async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
     """Find handoffs referencing a file path: exact match or path suffix
     (e.g. 'auth.py' matches 'src/auth.py'). Answers 'which handoffs touched
     this file'."""
-    name = re.split(r"[\\/]", _LINE_SUFFIX_RE.sub("", path.strip()))[-1]
+    name = file_basename(path)
     if not name:
         return []
     async with _db() as db:
-        # The substring test narrows the candidates; _file_matches decides.
+        # The substring test narrows the candidates; file_matches decides.
         result = await db.query(
             "SELECT id, task_slug, git_branch, timestamp, files, refs FROM handoff "
             "WHERE files != NONE AND string::contains(array::join(files, ' '), $name) "
@@ -791,7 +829,7 @@ async def find_handoffs_by_file(path: str, limit: int = 10) -> list[dict]:
             {"name": name},
         )
     rows = result[0] if result else []
-    matches = [r for r in rows if any(_file_matches(f, path) for f in r.get("files") or [])]
+    matches = [r for r in rows if any(file_matches(f, path) for f in r.get("files") or [])]
     return matches[:max(0, limit)]
 
 
@@ -834,6 +872,115 @@ async def close_handoff(handoff_id: str) -> dict:
         if not rows:
             raise ValueError(f"Handoff not found: {handoff_id}")
         return rows[0]
+
+
+# --- Decision ledger ---
+
+DECISION_KINDS = ("decision", "dead_end")
+
+
+def _decision_key(task_slug: str, kind: str, text: str) -> tuple[str, str]:
+    """(record key, text hash) for a ledger entry: one record per task, kind and statement."""
+    text_hash = hashlib.sha256(" ".join(text.lower().split()).encode("utf-8")).hexdigest()
+    key = hashlib.sha256(f"{task_slug}\n{kind}\n{text_hash}".encode("utf-8")).hexdigest()[:40]
+    return key, text_hash
+
+
+def _table_record(record_id: str, table: str) -> RecordID:
+    rid = _to_record_id(record_id)
+    if rid.table_name != table or not str(rid.id):
+        raise ValueError(f"expected a {table} id like '{table}:abc', got {record_id!r}")
+    return rid
+
+
+async def record_decision(
+    task_slug: str,
+    text: str,
+    rationale: str = "",
+    *,
+    kind: str = "decision",
+    files: Optional[list[str]] = None,
+    source_handoff_id: Optional[str] = None,
+    supersedes_id: Optional[str] = None,
+) -> dict:
+    """Add a decision or dead end to the task's ledger; recording the same statement again updates it.
+
+    kind: "decision" (a settled choice) or "dead_end" (an approach that failed,
+    or a pitfall, so it isn't retried). supersedes_id marks an earlier ledger
+    entry superseded by this one. Files are taken from the text if not given.
+    """
+    if kind not in DECISION_KINDS:
+        raise ValueError(f"kind must be one of {DECISION_KINDS}, not {kind!r}")
+    text = " ".join((text or "").split())
+    if not text:
+        raise ValueError("decision text is empty")
+    rationale = " ".join((rationale or "").split())
+    if files is None:
+        files, _ = extract_files_refs(text, rationale)
+    key, text_hash = _decision_key(task_slug, kind, text)
+    params: dict = {"key": key, "slug": task_slug, "kind": kind, "text": text,
+                    "hash": text_hash, "files": files}
+    assignments = [
+        "task_slug = $slug", "kind = $kind", "text = $text", "text_hash = $hash",
+        "files = array::union(files ?? [], $files)", "status = status ?? 'settled'",
+        "updated_at = time::now()",
+    ]
+    if rationale:
+        assignments.append("rationale = $rationale")
+        params["rationale"] = rationale
+    if source_handoff_id:
+        assignments.append("source = $source")
+        params["source"] = _table_record(source_handoff_id, "handoff")
+
+    async with _db() as db:
+        old = None
+        if supersedes_id:
+            old = _table_record(supersedes_id, "decision")
+            if str(old.id) == key:
+                raise ValueError("a decision cannot supersede itself")
+            found = await db.query("SELECT id FROM $old;", {"old": old})
+            if not found or not found[0]:
+                raise ValueError(f"decision not found: {supersedes_id}")
+        result = await db.query(
+            f"UPSERT type::record('decision', $key) SET {', '.join(assignments)} RETURN AFTER;",
+            params,
+        )
+        record = result[0][0]
+        if old is not None:
+            await db.query(
+                "UPDATE $old SET status = 'superseded', superseded_by = $new, "
+                "updated_at = time::now();",
+                {"old": old, "new": record["id"]},
+            )
+        return record
+
+
+async def list_decisions(
+    task_slug: str,
+    *,
+    kind: Optional[str] = None,
+    file: Optional[str] = None,
+    include_superseded: bool = False,
+    limit: int = 50,
+) -> list[dict]:
+    """Ledger entries for a task, newest first; file narrows to entries about that file."""
+    if kind is not None and kind not in DECISION_KINDS:
+        raise ValueError(f"kind must be one of {DECISION_KINDS}, not {kind!r}")
+    limit = max(1, min(int(limit), 200))
+    where, params = ["task_slug = $slug"], {"slug": task_slug, "limit": limit}
+    if kind:
+        where.append("kind = $kind")
+        params["kind"] = kind
+    if not include_superseded:
+        where.append("status = 'settled'")
+    # With a file filter the path rule runs here, so fetch before limiting.
+    sql = f"SELECT * FROM decision WHERE {' AND '.join(where)} ORDER BY updated_at DESC"
+    async with _db() as db:
+        result = await db.query(sql + ("" if file else " LIMIT $limit") + ";", params)
+    rows = result[0] if result else []
+    if file:
+        rows = [r for r in rows if any(file_matches(f, file) for f in r.get("files") or [])]
+    return rows[:limit]
 
 
 # --- Window management (new) ---

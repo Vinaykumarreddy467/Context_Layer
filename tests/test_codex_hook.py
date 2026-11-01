@@ -1,6 +1,9 @@
-"""Unit tests for adapters/codex/hook.py (no database needed)."""
+"""Tests for adapters/codex/hook.py (only the integration-marked one needs a database)."""
 import io
 import json
+import uuid
+
+import pytest
 
 
 def _write_jsonl(path, records):
@@ -76,16 +79,20 @@ async def test_session_start_emits_additional_context(codex_hook, monkeypatch, c
     output = json.loads(capsys.readouterr().out)
     hook_output = output["hookSpecificOutput"]
     assert hook_output["hookEventName"] == "SessionStart"
-    assert hook_output["additionalContext"].endswith("Latest decisions\n\nNext steps")
+    assert hook_output["additionalContext"] == (
+        "Relevant Context Layer handoff for this project:\n\nLatest decisions\n\nNext steps\n\n"
+        + codex_hook.LEDGER_NUDGE.format(slug="proj"))
 
 
-async def test_session_start_silent_without_context(codex_hook, monkeypatch, capsys):
+async def test_session_start_without_context_only_nudges(codex_hook, monkeypatch, capsys):
     async def no_context(task_slug):
         return None
 
     monkeypatch.setattr(codex_hook.cl, "get_current_context", no_context)
     await codex_hook._session_start("proj")
-    assert capsys.readouterr().out == ""
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert context == codex_hook.LEDGER_NUDGE.format(slug="proj")
+    assert "record_decision" in context and "task_slug: proj" in context
 
 
 async def test_session_end_with_empty_transcript_saves_nothing(codex_hook, monkeypatch, tmp_path):
@@ -98,3 +105,33 @@ async def test_session_end_with_empty_transcript_saves_nothing(codex_hook, monke
              "transcript_path": str(tmp_path / "absent.jsonl")}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
     await codex_hook.main()
+
+
+@pytest.mark.integration
+async def test_post_compact_saves_the_summary_and_its_pitfalls(codex_hook, monkeypatch, tmp_path):
+    slug = f"post-compact-{uuid.uuid4().hex[:8]}"
+    first = await codex_hook.cl.create_handoff(slug, raw_content="user: raw transcript")
+    monkeypatch.setenv("CONTEXT_LAYER_TASK_SLUG", slug)
+    summary = (
+        "Summary:\n1. Primary Request and Intent:\n   - Fix the login bug.\n\n"
+        "4. Errors and fixes:\n   - Calling refresh() in src/auth.py deadlocks.\n\n"
+        "7. Pending Tasks:\n   - Add a regression test.\n\n"
+        "8. Current Work:\n   - The fix is in review.\n"
+    )
+    event = {"hook_event_name": "PostCompact", "cwd": str(tmp_path), "session_id": "s-1",
+             "trigger": "auto", "compact_summary": summary}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
+    await codex_hook.main()
+
+    latest = await codex_hook.cl.get_latest_handoff(slug)
+    assert latest["compacted"] is True
+    assert latest["summary"] == "Request: Fix the login bug.\n\nCurrent work: The fix is in review."
+    assert latest["next_steps"] == ["Add a regression test."]
+    assert latest["platform_session_id"] == "s-1"
+    lineage = await codex_hook.cl.get_handoff_lineage(str(latest["id"]))
+    assert [str(h["id"]) for h in lineage["continues_from"]] == [str(first["id"])]
+
+    [pitfall] = await codex_hook.cl.list_decisions(slug, file="src/auth.py")
+    assert pitfall["kind"] == "dead_end"
+    assert str(pitfall["source"]) == str(latest["id"])
+    assert (tmp_path / "CONTEXT.md").is_file()

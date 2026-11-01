@@ -299,6 +299,45 @@ async def close_handoff(handoff_id: str) -> dict:
 
 
 @_tool()
+async def record_decision(
+    task_slug: str,
+    text: str,
+    rationale: str = "",
+    kind: str = "decision",
+    supersedes_id: Optional[str] = None,
+) -> dict:
+    """
+    Record a settled decision, or a dead end, in the task's decision ledger.
+    Every future session on this task sees it at session start.
+
+    Call it the moment a choice is settled (kind="decision", with the real
+    rationale) or an approach fails or a pitfall is found (kind="dead_end",
+    with why), so a later session neither relitigates nor retries it.
+    Recording the same statement again updates it. When a decision replaces
+    an earlier one, pass the earlier entry's id as supersedes_id.
+    """
+    return _safe(await cl.core.record_decision(
+        task_slug, text, rationale, kind=kind, supersedes_id=supersedes_id))
+
+
+@_tool()
+async def list_decisions(
+    task_slug: str,
+    kind: Optional[str] = None,
+    file: Optional[str] = None,
+    include_superseded: bool = False,
+    limit: int = 50,
+) -> list[dict]:
+    """
+    List a task's decision ledger, newest first: settled decisions and dead
+    ends (kind="decision" or "dead_end"). Pass file (e.g. "src/auth.py") to
+    see only entries about that file -- check this before changing it.
+    """
+    return _safe(await cl.core.list_decisions(
+        task_slug, kind=kind, file=file, include_superseded=include_superseded, limit=limit))
+
+
+@_tool()
 async def auto_summarize_handoff(
     transcript: str,
     task_slug: str,

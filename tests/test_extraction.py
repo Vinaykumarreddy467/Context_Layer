@@ -4,7 +4,8 @@ import uuid
 import pytest
 
 import context_layer as cl
-from context_layer.core import _file_matches, extract_files_refs
+from context_layer.core import extract_files_refs
+from context_layer.paths import file_matches
 
 
 def test_extensions_are_not_cut_short():
@@ -44,7 +45,7 @@ def test_standard_names_are_not_ticket_refs():
     ("src/auth.py", "", False),
 ])
 def test_file_matches_whole_path_segments(stored, query, expected):
-    assert _file_matches(stored, query) is expected
+    assert file_matches(stored, query) is expected
 
 
 @pytest.mark.integration

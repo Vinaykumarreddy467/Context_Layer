@@ -16,17 +16,19 @@ CLI:
 """
 
 import json
-import logging
 import os
 import sys
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
-
-logger = logging.getLogger("context_layer.identity")
 
 IDENTITY_FILE = ".context-layer.json"
 ENV_OVERRIDE = "CONTEXT_LAYER_TASK_SLUG"
+
+
+def _log():
+    # Imported on use: the edit-time hook loads this module on every edit,
+    # and logging alone would double its startup time.
+    import logging
+    return logging.getLogger("context_layer.identity")
 
 
 def resolve_task_slug(cwd: str) -> str:
@@ -51,9 +53,9 @@ def resolve_task_slug(cwd: str) -> str:
                 slug = data.get("task_slug")
                 if slug:
                     return slug
-                logger.warning("%s exists but has no task_slug field", candidate)
+                _log().warning("%s exists but has no task_slug field", candidate)
             except (OSError, json.JSONDecodeError) as e:
-                logger.warning("could not read %s: %s", candidate, e)
+                _log().warning("could not read %s: %s", candidate, e)
 
     # No identity file found - fail hard to prevent silent fragmentation
     raise RuntimeError(
@@ -69,6 +71,9 @@ def init_project_identity(cwd: str, task_slug: str | None = None) -> str:
     or a freshly generated UUID if none given). Meant to be run once per
     project, then committed to version control.
     """
+    import uuid
+    from datetime import datetime, timezone
+
     slug = task_slug or uuid.uuid4().hex[:12]
     target = Path(cwd or os.getcwd()).resolve() / IDENTITY_FILE
     payload = {
@@ -76,11 +81,13 @@ def init_project_identity(cwd: str, task_slug: str | None = None) -> str:
         "created": datetime.now(timezone.utc).isoformat(),
     }
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    logger.info("wrote %s with task_slug=%r", target, slug)
+    _log().info("wrote %s with task_slug=%r", target, slug)
     return slug
 
 
 def main() -> int:
+    import logging
+
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     args = sys.argv[1:]
     cmd = args[0] if args else "resolve"

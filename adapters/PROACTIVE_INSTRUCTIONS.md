@@ -16,6 +16,10 @@ You can use Context Layer MCP tools to keep durable project context.
   Use create_handoff when decisions and next steps are already structured;
   use auto_summarize_handoff when you have a transcript to summarize.
 - Search prior handoffs before asking the user to repeat project decisions.
+- When a choice is settled, call record_decision with the real rationale.
+  When an approach fails or you hit a pitfall, call record_decision with
+  kind "dead_end" and why, so no later session retries it.
+- Before changing a file, call list_decisions with file set to its path.
 - Include only work-relevant content. Do not save secrets or unrelated
   sensitive material in raw_content.
 ```

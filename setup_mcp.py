@@ -13,7 +13,8 @@ Writes (merging with existing files, never clobbering):
   .cursor/mcp.json          Cursor
   opencode.json(c)          OpenCode / OpenWork (merged)
   .mcp.json                 Claude Code (MCP server)
-  .claude/settings.json     Claude Code (SessionStart / PreCompact / SessionEnd hooks)
+  .claude/settings.json     Claude Code (SessionStart / PreCompact / PostCompact / SessionEnd
+                            hooks, plus PreToolUse file notes before edits)
   ~/.config/claude-desktop/claude_desktop_config.json   Claude Desktop (global)
   copilot-hooks.json        Copilot (merged; wires checkpoint + resume hooks)
   .codex/hooks.json         Codex (loads context at startup; saves on compact/end)
@@ -196,10 +197,17 @@ def write_claude_code(project_root: Path, server: dict):
         enabled.append(server["name"])
     # Claude Code's hook payload (hook_event_name, transcript_path, cwd) and
     # SessionStart additionalContext output match Codex's, so the same adapter serves both.
-    command = f'"{venv_python_path(ROOT).as_posix()}" "{(ROOT / "adapters" / "codex" / "hook.py").as_posix()}"'
+    python = venv_python_path(ROOT).as_posix()
+    command = f'"{python}" "{(ROOT / "adapters" / "codex" / "hook.py").as_posix()}"'
     _merge_hook_py_hooks(settings, command, (
-        ("SessionStart", "startup|resume|clear|compact"), ("PreCompact", None), ("SessionEnd", None),
+        ("SessionStart", "startup|resume|clear|compact"), ("PreCompact", None),
+        ("PostCompact", None), ("SessionEnd", None),
     ))
+    # Ledger notes on a file right before it is edited. Standard library only,
+    # so -S skips site-packages and keeps each edit's overhead low.
+    file_context = f'"{python}" -S "{(ROOT / "adapters" / "codex" / "file_context.py").as_posix()}"'
+    _merge_hook_py_hooks(settings, file_context, (("PreToolUse", "Edit|MultiEdit|Write|NotebookEdit"),),
+                         script="file_context.py", timeout=10)
     target.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     print("  [OK] .claude/settings.json (hooks)")
 
@@ -265,11 +273,15 @@ def _normalize_cmd(cmd: str) -> str:
     return cmd.replace("\\", "/").replace('"', '').lower()
 
 
-def _merge_hook_py_hooks(data: dict, command: str, events) -> None:
-    """Merge adapters/codex/hook.py lifecycle hooks into a hooks config in place.
+HOOK_STATUS = {"SessionStart": "Loading Context Layer context", "PreToolUse": None}
 
-    events: (event name, matcher or None) pairs. Hook entries pointing at a
-    hook.py from another checkout or OS (e.g. a committed Windows venv path)
+
+def _merge_hook_py_hooks(data: dict, command: str, events, *, script: str = "hook.py",
+                         timeout: int | None = None) -> None:
+    """Merge an adapters/codex/<script> hook into a hooks config in place.
+
+    events: (event name, matcher or None) pairs. Hook entries pointing at the
+    script from another checkout or OS (e.g. a committed Windows venv path)
     would fail to launch here, so they are dropped.
     """
     hooks = data.setdefault("hooks", {})
@@ -277,7 +289,7 @@ def _merge_hook_py_hooks(data: dict, command: str, events) -> None:
 
     def is_stale_context_layer(hook: dict) -> bool:
         cmd = _normalize_cmd(str(hook.get("command", "")))
-        return cmd.rstrip().endswith("adapters/codex/hook.py") and cmd != normalized_command
+        return cmd.rstrip().endswith(f"adapters/codex/{script}") and cmd != normalized_command
 
     for event, matcher in events:
         groups = []
@@ -295,9 +307,13 @@ def _merge_hook_py_hooks(data: dict, command: str, events) -> None:
         )
         if has_context_layer:
             continue
-        group = {"hooks": [{"type": "command", "command": command,
-                            "statusMessage": "Loading Context Layer context"
-                            if event == "SessionStart" else "Saving Context Layer handoff"}]}
+        hook = {"type": "command", "command": command}
+        status = HOOK_STATUS.get(event, "Saving Context Layer handoff")
+        if status:
+            hook["statusMessage"] = status
+        if timeout:
+            hook["timeout"] = timeout
+        group = {"hooks": [hook]}
         if matcher is not None:
             group["matcher"] = matcher
         groups.append(group)

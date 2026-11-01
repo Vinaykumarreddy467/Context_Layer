@@ -109,6 +109,30 @@ def test_manual_raw_content_keeps_its_start(monkeypatch):
     assert content.endswith("...[truncated]...")
 
 
+def test_missing_ledger_table_keeps_the_rest_of_the_context(monkeypatch):
+    from surrealdb.errors import NotFoundError
+
+    record = {"id": "handoff:x", "task_slug": "pre-0005", "git_branch": None, "status": "open",
+              "decisions": [], "next_steps": ["Ship it"], "raw_content": "notes"}
+
+    class FakeDatabase:
+        async def query(self, sql, _params=None):
+            if "FROM decision" in sql:
+                raise NotFoundError("NotFound", "The table 'decision' does not exist")
+            return [[record]]
+
+        async def close(self):
+            return None
+
+    async def connect(_ns=None, _db=None):
+        return FakeDatabase()
+
+    monkeypatch.setattr(core, "_connect", connect)
+    result = asyncio.run(core.get_current_context("pre-0005"))
+    names = [s["name"] for s in result["sections"]]
+    assert names[0] == "latest_handoff" and "decision_ledger" not in names
+
+
 def test_truncate_to_tokens_keeps_requested_end():
     text = "START " + "middle " * 5000 + " END"
     assert core._truncate_to_tokens(text, 50).endswith(" END")

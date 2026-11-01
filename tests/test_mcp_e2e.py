@@ -11,6 +11,7 @@ EXPECTED_TOOLS = {
     "hybrid_search_handoffs", "get_handoff_lineage", "find_handoffs_by_file",
     "get_context_capsule", "context_for_window", "summarize_for_window",
     "token_budget_report", "list_skills", "get_skill", "ensure_project_ready",
+    "record_decision", "list_decisions",
 }
 
 TRANSCRIPT = (
@@ -97,3 +98,13 @@ async def test_every_tool(mcp_server, tmp_path):
     assert ready["ready"] is True and ready["slug"] == "e2e-ready"
     assert set(ready["created"]) == {".vscode/mcp.json", ".context-layer.json"}
     assert (tmp_path / ".context-layer.json").is_file()
+
+    slug = f"e2e-ledger-{uuid.uuid4().hex[:8]}"
+    recorded = await mcp_server.call_tool("record_decision", {
+        "task_slug": slug, "text": "Keep src/auth.py stateless", "rationale": "scales out"})
+    assert recorded["status"] == "settled" and recorded["files"] == ["src/auth.py"]
+    response = await mcp_server.request("tools/call", {
+        "name": "list_decisions", "arguments": {"task_slug": slug, "file": "auth.py"}})
+    structured = response["result"]["structuredContent"]
+    listed = structured.get("result", structured)
+    assert [d["id"] for d in listed] == [recorded["id"]]

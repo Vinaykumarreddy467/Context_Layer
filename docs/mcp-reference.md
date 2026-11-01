@@ -1,6 +1,6 @@
 # MCP reference
 
-The Context Layer server exposes 17 MCP tools and the resource template `context://current/{task_slug}`. MCP clients generally start the server over stdio using the generated project configuration.
+The Context Layer server exposes 19 MCP tools and the resource template `context://current/{task_slug}`. MCP clients generally start the server over stdio using the generated project configuration.
 
 ## Save and manage handoffs
 
@@ -11,6 +11,17 @@ The Context Layer server exposes 17 MCP tools and the resource template `context
 | `append_next_step` | Add a next step to an existing handoff. |
 | `close_handoff` | Mark a handoff complete. |
 | `resume_handoff` | Return the latest handoff for a project and mark it resumed. |
+
+## Decision ledger
+
+Settled decisions and dead ends (approaches that failed, pitfalls) are kept per project, across handoffs. Session-start context includes them, and the Claude Code edit hook shows the ones that name a file right before that file is edited.
+
+| Tool | Use |
+|---|---|
+| `record_decision` | Record a settled decision (`kind="decision"`) or a dead end (`kind="dead_end"`) with its rationale. Recording the same statement again updates it; `supersedes_id` retires an earlier entry. |
+| `list_decisions` | List a project's ledger, newest first; `file` narrows it to entries about one file. |
+
+Claude Code's own compaction summary also feeds the ledger: its "Errors and fixes" become dead ends.
 
 ## Search and trace
 
@@ -49,7 +60,7 @@ Text and semantic search results include each handoff's `id` so callers can trac
 | Client/pattern | Integration | Behavior and caveat |
 |---|---|---|
 | Codex | `adapters/codex/hook.py` | Loads context at session start; saves before compaction and at session end. MCP server registration and project hook trust are separate client steps. |
-| Claude Code | `adapters/codex/hook.py` | `context-layer init` writes the server to `.mcp.json` and wires `SessionStart` / `PreCompact` / `SessionEnd` hooks into `.claude/settings.json`. |
+| Claude Code | `adapters/codex/hook.py`, `adapters/codex/file_context.py` | `context-layer init` writes the server to `.mcp.json` and wires hooks into `.claude/settings.json`: `SessionStart` loads context; `PreCompact` / `SessionEnd` save the transcript; `PostCompact` saves Claude's own compaction summary as a distilled handoff (its pitfalls go to the ledger); `PreToolUse` on edits adds ledger notes about the file being edited. |
 | VS Code Copilot | `adapters/copilot/pre_compact.py` | Pre-compaction integration; event/payload support depends on the client version. |
 | OpenCode | `adapters/opencode/` | Plugins and hooks connect to session/compaction lifecycle events. |
 | Custom Python agent | `adapters/generic_loop.py`, `context_layer/trigger.py` | Example token-threshold checkpoint flow. |

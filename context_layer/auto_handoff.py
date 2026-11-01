@@ -196,12 +196,39 @@ async def summarize_and_store(
         continues_from_id=continues_from_id,
         platform_session_id=platform_session_id,
     )
+    if extraction_status == "claude":
+        # Model-extracted decisions are reliable enough for the ledger; the
+        # local rule-based ones are not, so they stay in the handoff only.
+        await record_ledger(task_slug, extracted.get("decisions", []), handoff["id"])
     # Keep extraction diagnostics in the tool result, not the persisted
     # schema-full handoff record, so API failures do not alter DB schema.
     handoff["extraction_status"] = extraction_status
     if extraction_warning:
         handoff["extraction_warning"] = extraction_warning
     return handoff
+
+
+async def record_ledger(
+    task_slug: str,
+    decisions: list[dict],
+    source_handoff_id,
+    dead_ends: Optional[list[str]] = None,
+) -> int:
+    """Copy decisions ({"text", "rationale"}) and dead ends into the decision ledger.
+
+    Best effort: one bad entry is logged and skipped. Returns how many were recorded.
+    """
+    entries = [("decision", d.get("text", ""), d.get("rationale", "")) for d in decisions]
+    entries += [("dead_end", text, "") for text in dead_ends or []]
+    recorded = 0
+    for kind, text, rationale in entries:
+        try:
+            await cl.core.record_decision(
+                task_slug, text, rationale, kind=kind, source_handoff_id=str(source_handoff_id))
+            recorded += 1
+        except Exception:
+            logger.warning("could not record %s %r in the ledger", kind, text[:80], exc_info=True)
+    return recorded
 
 
 async def _extract_with_claude(transcript: str) -> dict:

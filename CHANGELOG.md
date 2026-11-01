@@ -9,6 +9,9 @@
 - Structured logging to stderr and a rotating file (`context_layer/log.py`); every MCP tool call is logged.
 - Docker/compose files, systemd units, `scripts/backup_db.py` and `docs/operations.md`.
 - Claude Code setup: `.mcp.json` plus SessionStart / PreCompact / SessionEnd hooks.
+- Decision ledger (migration 0005): settled decisions and dead ends per project, kept across handoffs, with `record_decision` / `list_decisions` MCP tools and supersession. Session-start context includes them, and the session-start hook reminds the agent to record them.
+- Claude Code PostCompact hook: Claude's own compaction summary is stored as a distilled handoff (`compacted: true`); its "Errors and fixes" become dead ends in the ledger (`context_layer/compact_summary.py`).
+- Claude Code PreToolUse hook on edits (`adapters/codex/file_context.py`): ledger entries that name the file are added to the agent's context right before it edits that file.
 
 ### Changed
 - HTTP API: CORS off by default, localhost-only without an API key, JSON-only POST, no error details in 500s.
