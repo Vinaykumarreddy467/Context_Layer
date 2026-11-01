@@ -24,4 +24,4 @@ You can use Context Layer MCP tools to keep durable project context.
   sensitive material in raw_content.
 ```
 
-This approach depends on the agent remembering to call the tools. Use a client’s native lifecycle adapter where available for automatic session and compaction checkpoints. See the adapter table in the project README.
+This approach depends on the agent remembering to call the tools. Use a client’s native lifecycle adapter where available for automatic session and compaction checkpoints. See the [adapter table](../docs/mcp-reference.md#client-adapters).

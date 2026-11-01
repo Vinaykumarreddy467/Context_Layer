@@ -12,22 +12,33 @@ python -m venv venv
 python -m pip install -e ".[dev]"
 ```
 
-Configure `.env` and a disposable SurrealDB database before running integration scripts.
+Configure `.env` before running the integration tests. The `dev` extra includes pytest, pytest-asyncio, ruff, and tiktoken.
 
 ## Tests and data safety
 
-Files under `tests/` are executable integration scripts. They are not a conventional pytest suite; several connect to the configured database, start MCP, create records, or load the embedding model. Review a script before running it and point it at disposable test data. Examples:
+`tests/` is a pytest suite. Unit tests need no database. Tests marked `integration` need a running SurrealDB and a root login, because they create and drop their own database.
 
-```text
-python tests/test_mcp_e2e.py
-python tests/test_mcp_semantic.py
-python tests/test_migrations.py
-python tests/test_handoff.py
-python tests/test_adapter_query.py
-python tests/test_api_and_sync.py
+```bash
+pytest -m "not integration"            # unit tests, no database
+SURREAL_DB=context_layer_test3 pytest  # everything, against SurrealDB
 ```
 
-Do not aim integration runs at a database whose contents must be preserved.
+On Windows, set the variable first: `$env:SURREAL_DB = "context_layer_test3"`.
+
+`tests/conftest.py` protects your data: `SURREAL_DB` must contain "test", or the run refuses to start, and a random name is used when it is unset. The test database is dropped and migrated before the session and dropped afterwards. The suite also removes any Claude API key, so it never calls the paid API.
+
+Tests log to `data/logs/context-layer.log` like any other run. Set `CONTEXT_LAYER_LOG_FILE=-` to keep them out of it.
+
+`tests/test_opencode_plugin.py` loads the TypeScript plugin, so it needs Bun, or Node 22.6+ built with TypeScript support (some distro packages lack it). It skips otherwise.
+
+## Lint and CI
+
+```bash
+ruff check .
+pre-commit install   # optional: run ruff on each commit
+```
+
+`.github/workflows/ci.yml` runs ruff, the unit tests, and the integration tests against an in-memory SurrealDB, on Linux and Windows with Python 3.12 and Node 22.
 
 ## Code changes
 
@@ -35,6 +46,8 @@ Do not aim integration runs at a database whose contents must be preserved.
 - Keep MCP protocol output on stdout and startup/logging messages on stderr for stdio clients.
 - Preserve clear startup and diagnostic errors so users can distinguish database, migration, model, and client setup failures.
 - Keep client-specific lifecycle assumptions inside adapters and document limitations when host event support is incomplete.
+- Keep `adapters/codex/file_context.py` free of third-party imports. It runs before every edit under `python -S`, and it loads `context_layer/env.py`, `paths.py`, and `project_identity.py` directly by path, so those three must stay standard-library only and import nothing heavy at module level.
+- In the OpenCode plugin, export only `ContextLayerPlugin`: OpenCode calls every export of a plugin file as a plugin.
 - Never commit `.env`, real credentials, or machine-specific generated paths.
 
 See [Migration workflow](../sql/migrations/README.md) before changing the schema.

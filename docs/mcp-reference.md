@@ -1,6 +1,6 @@
-# MCP reference
+# MCP and HTTP reference
 
-The Context Layer server exposes 19 MCP tools and the resource template `context://current/{task_slug}`. MCP clients generally start the server over stdio using the generated project configuration.
+The Context Layer server exposes 19 MCP tools and the resource template `context://current/{task_slug}`. MCP clients generally start the server over stdio using the generated project configuration. Agents without MCP can use the [HTTP API](#http-api).
 
 ## Save and manage handoffs
 
@@ -55,14 +55,33 @@ Tool argument schemas are exposed by the server through MCP `tools/list`; use th
 
 Text and semantic search results include each handoff's `id` so callers can trace results and retrieval evaluation can compare them with labeled expected IDs.
 
+## HTTP API
+
+`scripts/api_server.py` serves the same core over REST for agents and scripts without MCP. Start it with `python scripts/api_server.py [--host 127.0.0.1] [--port 8123]`. It doesn't start SurrealDB or apply migrations.
+
+| Endpoint | Use |
+|---|---|
+| `GET /health` | Liveness check. |
+| `GET /context/{task_slug}?max_tokens=8000` | Assembled context; `max_tokens` is 256 to 32000. |
+| `GET /capsule/{task_slug}` | Portable Markdown primer. |
+| `GET /search?q=...&mode=hybrid&limit=5&task_slug=...` | Search; `mode` is `hybrid`, `text`, or `semantic`; `limit` is 1 to 100. |
+| `POST /handoffs` | Create a handoff. Requires `task_slug`, `decisions`, `next_steps`, and `raw_content`. |
+| `POST /summarize` | Extract and store a handoff from `transcript`, `task_slug`, and `git_branch`. |
+| `POST /sync` | Write `CONTEXT.md` to `project_dir`, which must contain `.context-layer.json`. |
+
+With `CONTEXT_LAYER_API_KEY` set, every request needs `Authorization: Bearer <key>` or `X-API-Key: <key>`. Without a key, the server binds to loopback only and answers only requests with a localhost `Host` header. POST bodies must be `application/json`, up to 1 MiB. Errors are `{"error": {"code", "message"}}`. The decision ledger isn't exposed over HTTP yet.
+
+`context-layer-api.postman_collection.json` is a ready-made Postman collection for these endpoints.
+
 ## Client adapters
 
 | Client/pattern | Integration | Behavior and caveat |
 |---|---|---|
 | Codex | `adapters/codex/hook.py` | Loads context at session start; saves before compaction and at session end. MCP server registration and project hook trust are separate client steps. |
 | Claude Code | `adapters/codex/hook.py`, `adapters/codex/file_context.py` | `context-layer init` writes the server to `.mcp.json` and wires hooks into `.claude/settings.json`: `SessionStart` loads context; `PreCompact` / `SessionEnd` save the transcript; `PostCompact` saves Claude's own compaction summary as a distilled handoff (its pitfalls go to the ledger); `PreToolUse` on edits adds ledger notes about the file being edited. |
-| VS Code Copilot | `adapters/copilot/pre_compact.py` | Pre-compaction integration; event/payload support depends on the client version. |
-| OpenCode | `adapters/opencode/` | Plugins and hooks connect to session/compaction lifecycle events. |
+| GitHub Copilot | `copilot-hooks.json`, `hooks/context-layer-*.js` | `sessionStart` loads the latest handoff; `userPromptSubmitted` saves a checkpoint once the transcript passes a token threshold. |
+| VS Code Copilot Chat | `adapters/copilot/pre_compact.py` | Optional pre-compaction hook, wired by hand from `adapters/copilot/hooks.json`. Its payload format is unconfirmed; see the notes in the file. |
+| OpenCode / OpenWork | `adapters/opencode/` | `context-layer init` deploys the plugin to `.opencode/plugins/`. The `session.idle` event saves a checkpoint past a token threshold, and `experimental.session.compacting` saves before compaction. It passes the transcript in a temporary file. It doesn't load context at session start, so the agent calls the MCP tools for that. |
 | Custom Python agent | `adapters/generic_loop.py`, `context_layer/trigger.py` | Example token-threshold checkpoint flow. |
 | MCP-only client | `adapters/PROACTIVE_INSTRUCTIONS.md` | Agent-initiated calls guided by project instructions; no automatic lifecycle hook. |
 

@@ -1,6 +1,8 @@
 -- ============================================================
 -- CONTEXT LAYER: Complete SurrealQL Reference
--- Run sections top to bottom in Surrealist's query editor.
+-- For reading and for trying queries in Surrealist's query editor, not for
+-- setting up a database: sql/migrations/ is the real schema, and the samples
+-- below change data (section 6.2 deletes). Use a disposable database.
 -- Assumes SurrealDB 3.0+ syntax (FULLTEXT ANALYZER).
 -- If your instance is pre-3.0, swap FULLTEXT -> SEARCH.
 -- ============================================================
@@ -16,7 +18,7 @@ DEFINE TABLE handoff SCHEMAFULL;
 
 DEFINE FIELD timestamp    ON handoff TYPE datetime   DEFAULT time::now();
 DEFINE FIELD task_slug    ON handoff TYPE string;
-DEFINE FIELD git_branch   ON handoff TYPE string;
+DEFINE FIELD git_branch   ON handoff TYPE option<string>;
 DEFINE FIELD status       ON handoff TYPE string      DEFAULT 'open'; -- open | resumed | closed
 DEFINE FIELD decisions    ON handoff TYPE array<object>;
 DEFINE FIELD decisions.*.text      ON handoff TYPE string;
@@ -26,7 +28,9 @@ DEFINE FIELD raw_content  ON handoff TYPE string;
 DEFINE FIELD summary      ON handoff TYPE option<string>; -- optional: pre-existing records may lack it
 DEFINE FIELD platform_session_id ON handoff TYPE option<string>; -- native session id of the originating platform; metadata only, never a linking key
 DEFINE FIELD token_count  ON handoff TYPE int         DEFAULT 0;   -- for budget-aware compaction later
-DEFINE FIELD compacted    ON handoff TYPE bool         DEFAULT false; -- true if this is a summarized/compacted record
+DEFINE FIELD compacted    ON handoff TYPE bool         DEFAULT false; -- true if the content is a distilled summary, not a transcript
+DEFINE FIELD version      ON handoff TYPE int          DEFAULT 1;     -- handoff record format, exported as capsule_version
+DEFINE FIELD content_hash ON handoff TYPE option<string>;             -- SHA-256 of normalized raw_content, for duplicate detection
 DEFINE FIELD files        ON handoff TYPE option<array<string>>; -- file paths referenced (extracted at write time)
 DEFINE FIELD refs         ON handoff TYPE option<array<string>>; -- issue/requirement refs: #123, ABC-123, GH-123, URLs
 
@@ -184,3 +188,24 @@ SELECT task_slug, math::sum(token_count) AS total_tokens
 -- ============================================================
 
 LIVE SELECT * FROM handoff WHERE task_slug = "implementing-auth";
+
+
+-- ============================================================
+-- 8. DECISION LEDGER: decisions and dead ends across handoffs
+-- The application writes these with core.record_decision, which derives
+-- the record id from the task, kind and text. See migration 0005.
+-- ============================================================
+
+-- 8.1 Everything settled for a task, newest first (what session start loads)
+SELECT kind, text, rationale, updated_at FROM decision
+    WHERE task_slug = "implementing-auth" AND status = "settled"
+    ORDER BY updated_at DESC;
+
+-- 8.2 Only the dead ends: approaches not to retry
+SELECT text, rationale, updated_at FROM decision
+    WHERE task_slug = "implementing-auth" AND kind = "dead_end" AND status = "settled"
+    ORDER BY updated_at DESC;
+
+-- 8.3 What a decision replaced
+SELECT text, status, superseded_by FROM decision
+    WHERE task_slug = "implementing-auth" AND status = "superseded";

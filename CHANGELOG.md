@@ -14,6 +14,7 @@
 - Claude Code PreToolUse hook on edits (`adapters/codex/file_context.py`): ledger entries that name the file are added to the agent's context right before it edits that file.
 
 ### Changed
+- Documentation brought up to date with the code: README, all guides, the repository map, the diagram and quick reference, and the schema reference. Added an HTTP API reference, a data handling section, upgrade steps, troubleshooting, and known limitations.
 - HTTP API: CORS off by default, localhost-only without an API key, JSON-only POST, no error details in 500s.
 - One shared database connection per event loop with retry and reconnect.
 - Claude extraction uses the async client, structured output, a timeout and retries; default model is `claude-opus-5-5`.
