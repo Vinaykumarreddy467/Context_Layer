@@ -55,6 +55,17 @@ API_KEY = os.environ.get("CONTEXT_LAYER_API_KEY", "")
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def normalize_task_slug(task_slug: Optional[str]) -> Optional[str]:
+    """The canonical form of a task slug: trimmed and lowercased.
+
+    Slugs were compared exactly, so "Context_layer" and "context_layer" were
+    two projects with separate histories. Every core function that takes a
+    slug normalizes it first, and migration 0006 makes the database store
+    the same form (string::lowercase) whatever writes it.
+    """
+    return task_slug.strip().lower() if task_slug is not None else None
+
 _embedder = None
 _embedder_lock = threading.Lock()
 
@@ -483,6 +494,7 @@ async def assemble_context(
 
     Each section is truncated to fit within max_tokens.
     """
+    task_slug = normalize_task_slug(task_slug)
     async with _db() as db:
         # 1. Get latest handoff
         latest_result = await db.query(
@@ -660,6 +672,7 @@ async def create_handoff(
     is treated as a duplicate and the existing record is returned.
     platform_session_id alone is never a duplicate signal.
     """
+    task_slug = normalize_task_slug(task_slug)
     decisions = decisions or []
     next_steps = next_steps or []
     async with _db() as db:
@@ -730,6 +743,7 @@ async def create_handoff(
 
 async def get_latest_handoff(task_slug: str) -> Optional[dict]:
     """Fetch the most recent handoff for a task, without side effects."""
+    task_slug = normalize_task_slug(task_slug)
     async with _db() as db:
         result = await db.query(
             "SELECT * FROM handoff WHERE task_slug = $slug "
@@ -753,6 +767,7 @@ async def search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Full-text (BM25) search across handoff content."""
+    task_slug = normalize_task_slug(task_slug)
     async with _db() as db:
         if task_slug:
             sql = (
@@ -779,6 +794,7 @@ async def semantic_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Semantic (vector) search across handoff content, using the HNSW index."""
+    task_slug = normalize_task_slug(task_slug)
     vector = await _embed_async(query)
     async with _db() as db:
         # Clamp limit to reasonable range for KNN literal
@@ -808,6 +824,7 @@ async def hybrid_search_handoffs(
     query: str, task_slug: Optional[str] = None, limit: int = 5
 ) -> list[dict]:
     """Hybrid search: BM25 full-text + vector semantic, fused with reciprocal rank fusion (search::rrf)."""
+    task_slug = normalize_task_slug(task_slug)
     vector = await _embed_async(query)
     async with _db() as db:
         pool = max(limit * 4, 10)  # candidate pool per leg; rrf re-ranks
@@ -945,6 +962,7 @@ async def record_decision(
     or a pitfall, so it isn't retried). supersedes_id marks an earlier ledger
     entry superseded by this one. Files are taken from the text if not given.
     """
+    task_slug = normalize_task_slug(task_slug)
     if kind not in DECISION_KINDS:
         raise ValueError(f"kind must be one of {DECISION_KINDS}, not {kind!r}")
     text = " ".join((text or "").split())
@@ -1000,6 +1018,7 @@ async def list_decisions(
     limit: int = 50,
 ) -> list[dict]:
     """Ledger entries for a task, newest first; file narrows to entries about that file."""
+    task_slug = normalize_task_slug(task_slug)
     if kind is not None and kind not in DECISION_KINDS:
         raise ValueError(f"kind must be one of {DECISION_KINDS}, not {kind!r}")
     limit = max(1, min(int(limit), 200))
@@ -1036,6 +1055,7 @@ async def summarize_for_window(
     3. Otherwise, extract key info and create compressed handoff
     4. Return the compressed context
     """
+    task_slug = normalize_task_slug(task_slug)
     # Get full context without budget truncation
     ctx = await assemble_context(task_slug, max_tokens=32000)
     if ctx["total_tokens"] <= target_tokens:
@@ -1118,6 +1138,7 @@ async def get_token_budget_report(task_slug: str) -> dict:
     Report on token usage for a task's context.
     Useful for monitoring and debugging window pressure.
     """
+    task_slug = normalize_task_slug(task_slug)
     ctx = await assemble_context(task_slug, max_tokens=32000)
     async with _db() as db:
         latest_result = await db.query(

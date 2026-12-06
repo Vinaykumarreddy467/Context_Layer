@@ -9,6 +9,7 @@ The application schema is managed by the numbered SurrealQL files in this direct
 | `0003` | Makes `git_branch` optional. |
 | `0004` | `content_hash` for duplicate detection. |
 | `0005` | The `decision` table (decision ledger). |
+| `0006` | Stores `task_slug` trimmed and lowercased, and normalizes existing records. |
 
 ## Migration workflow
 
@@ -20,7 +21,7 @@ The application schema is managed by the numbered SurrealQL files in this direct
 
    The database must already be reachable with the configured `SURREAL_*` variables.
 
-2. Add a new file with the next four-digit version, for example `0006_add_handoff_field.surql`.
+2. Add a new file with the next four-digit version, for example `0007_add_handoff_field.surql`.
 3. Make the migration safe to apply to the expected prior schema. Avoid editing migrations that have already shipped or been applied; add a new migration instead.
 4. Validate the migration against a disposable database before using it with important data. The test suite does this for you: it migrates a throwaway database from scratch.
 5. Start the MCP server or run `python scripts/run_migrations.py` to apply pending versions.
