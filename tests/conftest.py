@@ -97,24 +97,25 @@ def codex_hook():
 
 # --- MCP server over stdio -------------------------------------------------
 
+HANG_DUMP_SECONDS = 60  # below McpServer.request's 120 s timeout
+
 class McpServer:
     """Minimal JSON-RPC client for mcp_server.py over stdin/stdout."""
 
     def __init__(self, proc: asyncio.subprocess.Process):
         self.proc = proc
         self._id = 0
-        # Drain stderr continuously: the server logs there, and once an unread
-        # pipe fills (about 8 KB on Windows) its next log write blocks and the
-        # server stops answering. The tail is kept for failure messages.
+        # Drain stderr continuously so the server can never block on a full
+        # pipe, and keep the tail (logs, hang stack dumps) for failure messages.
         self._stderr = bytearray()
         self._stderr_task = asyncio.ensure_future(self._drain_stderr())
 
     async def _drain_stderr(self) -> None:
         while chunk := await self.proc.stderr.read(4096):
             self._stderr += chunk
-            del self._stderr[:-20_000]
+            del self._stderr[:-40_000]
 
-    def stderr_tail(self, chars: int = 3000) -> str:
+    def stderr_tail(self, chars: int = 15_000) -> str:
         return self._stderr.decode(errors="replace")[-chars:]
 
     async def request(self, method: str, params: dict, timeout: float = 120) -> dict:
@@ -162,8 +163,15 @@ class McpServer:
 @pytest.fixture
 async def mcp_server(surreal_db):
     """Spawn mcp_server.py against the throwaway database and initialize it."""
+    # The server runs under faulthandler: if it is still alive after
+    # HANG_DUMP_SECONDS it prints every thread's stack to stderr, so a hung
+    # request fails with the stacks showing where it is stuck.
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, str(ROOT / "mcp_server.py"),
+        sys.executable, "-c",
+        "import faulthandler, runpy, sys; "
+        "faulthandler.dump_traceback_later(float(sys.argv[1]), repeat=True); "
+        "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+        str(HANG_DUMP_SECONDS), str(ROOT / "mcp_server.py"),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
