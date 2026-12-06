@@ -80,33 +80,23 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $dir
           & (Join-Path $dir "surreal.exe") version
 
-      - name: Start SurrealDB (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          nohup surreal start --username "$SURREAL_USER" --password "$SURREAL_PASS" \
-            --bind 127.0.0.1:8010 memory > "$RUNNER_TEMP/surreal.log" 2>&1 &
-
-      - name: Start SurrealDB (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Start-Process -FilePath surreal -NoNewWindow `
-            -ArgumentList "start", "--username", $env:SURREAL_USER, "--password", $env:SURREAL_PASS, "--bind", "127.0.0.1:8010", "memory" `
-            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "surreal.log") `
-            -RedirectStandardError (Join-Path $env:RUNNER_TEMP "surreal-err.log")
-
-      - name: Wait for SurrealDB
+      # Start, wait and test in one step: on Windows the runner kills a
+      # background process when the step that started it ends, so a server
+      # started in an earlier step is gone before the tests run.
+      - name: Integration tests
         shell: bash
         run: |
+          surreal start --username "$SURREAL_USER" --password "$SURREAL_PASS" \
+            --bind 127.0.0.1:8010 memory > "$RUNNER_TEMP/surreal.log" 2>&1 &
+          pid=$!
+          ready=
           for _ in $(seq 1 30); do
-            surreal is-ready --endpoint http://127.0.0.1:8010 && exit 0
+            kill -0 "$pid" 2>/dev/null || { echo "SurrealDB exited during startup"; exit 1; }
+            if surreal is-ready --endpoint http://127.0.0.1:8010; then ready=1; break; fi
             sleep 1
           done
-          echo "SurrealDB did not become ready"
-          exit 1
-
-      - name: Integration tests
-        run: pytest -m integration
+          [ -n "$ready" ] || { echo "SurrealDB did not become ready"; exit 1; }
+          pytest -m integration
 
       - name: SurrealDB log
         if: failure()
