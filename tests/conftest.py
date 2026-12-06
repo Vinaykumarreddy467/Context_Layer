@@ -103,6 +103,19 @@ class McpServer:
     def __init__(self, proc: asyncio.subprocess.Process):
         self.proc = proc
         self._id = 0
+        # Drain stderr continuously: the server logs there, and once an unread
+        # pipe fills (about 8 KB on Windows) its next log write blocks and the
+        # server stops answering. The tail is kept for failure messages.
+        self._stderr = bytearray()
+        self._stderr_task = asyncio.ensure_future(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        while chunk := await self.proc.stderr.read(4096):
+            self._stderr += chunk
+            del self._stderr[:-20_000]
+
+    def stderr_tail(self, chars: int = 3000) -> str:
+        return self._stderr.decode(errors="replace")[-chars:]
 
     async def request(self, method: str, params: dict, timeout: float = 120) -> dict:
         self._id += 1
@@ -110,13 +123,24 @@ class McpServer:
         self.proc.stdin.write((json.dumps(message) + "\n").encode())
         await self.proc.stdin.drain()
         while True:
-            line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=timeout)
+            try:
+                line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=timeout)
+            except TimeoutError:
+                raise TimeoutError(
+                    f"MCP server did not answer {method} within {timeout:.0f} s; "
+                    f"server stderr:\n{self.stderr_tail()}") from None
             if not line:
-                stderr = (await self.proc.stderr.read()).decode(errors="replace")
-                raise RuntimeError(f"MCP server exited during {method}:\n{stderr[-3000:]}")
+                await asyncio.sleep(0.2)  # let the drain task collect the last output
+                raise RuntimeError(f"MCP server exited during {method}:\n{self.stderr_tail()}")
             response = json.loads(line)
             if response.get("id") == self._id:  # skip notifications
                 return response
+
+    async def close(self) -> None:
+        if self.proc.returncode is None:
+            self.proc.terminate()
+        await self.proc.wait()
+        self._stderr_task.cancel()
 
     async def call_tool(self, name: str, arguments: dict, timeout: float = 120):
         """Call a tool and return its result decoded from the first text block."""
@@ -157,9 +181,7 @@ async def mcp_server(surreal_db):
         await proc.stdin.drain()
         yield server
     finally:
-        if proc.returncode is None:
-            proc.terminate()
-        await proc.wait()
+        await server.close()
 
 
 # --- REST API server -------------------------------------------------------
