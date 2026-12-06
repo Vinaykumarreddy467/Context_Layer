@@ -652,6 +652,13 @@ def main() -> int:
     # Loading the embedding model (and downloading it on first use) can take
     # longer than an MCP client waits for the handshake, so it loads in the
     # background while the server starts answering. Tools that need it wait.
+    # Its native libraries are imported here first, on the main thread, before
+    # any other thread exists: importing them on the warmup thread deadlocked
+    # on Windows (see cl.core.import_embedding_runtime). About 2 s.
+    try:
+        cl.core.import_embedding_runtime()
+    except Exception as exc:  # the warmup thread reports it with guidance
+        log.warning("could not import the embedding runtime: %s: %s", type(exc).__name__, exc)
     threading.Thread(target=_warm_embedder, name="embedder-warmup", daemon=True).start()
 
     log.info("MCP is ready and waiting for a client over stdio (this terminal is not "

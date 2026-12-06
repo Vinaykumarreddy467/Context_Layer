@@ -69,8 +69,25 @@ def embedding_cache_dir() -> Path:
     return Path(configured).expanduser() if configured else ROOT / "data" / "models"
 
 
+def import_embedding_runtime() -> None:
+    """Import fastembed and its native libraries (numpy, onnxruntime, tokenizers)
+    on the calling thread. Call it before any worker thread loads the model.
+
+    On Windows, loading a native DLL on one thread while another thread is
+    being started can deadlock both on the OS loader lock. CI hit exactly
+    this: the MCP warmup thread hung importing numpy while the event loop
+    hung in Thread.start() for asyncio.to_thread, and the tool call never
+    returned. Importing here, on the main or event-loop thread, means worker
+    threads only ever find these modules already loaded. A no-op once done.
+    """
+    import fastembed  # noqa: F401
+
+
 def _load_embedder():
-    """Load the embedding model once per process, downloading it on first use. Thread-safe."""
+    """Load the embedding model once per process, downloading it on first use. Thread-safe.
+
+    Call import_embedding_runtime() on the main or event-loop thread first
+    when this runs in a worker thread (see its docstring)."""
     global _embedder
     with _embedder_lock:
         if _embedder is None:
@@ -83,6 +100,7 @@ def _load_embedder():
 async def _ensure_embedder_loaded():
     """Load the embedding model in a worker thread so the event loop keeps running."""
     if _embedder is None:
+        import_embedding_runtime()  # native imports stay on this thread
         await asyncio.to_thread(_load_embedder)
 
 
@@ -98,6 +116,8 @@ def _embed(text: str) -> list[float]:
 
 async def _embed_async(text: str) -> list[float]:
     """_embed in a worker thread: loading and inference never block the event loop."""
+    if _embedder is None:
+        import_embedding_runtime()  # native imports stay on this thread
     return await asyncio.to_thread(_embed, text)
 
 

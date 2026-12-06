@@ -129,3 +129,51 @@ async def test_mcp_handshake_does_not_depend_on_the_model(tmp_path):
         if proc.returncode is None:
             proc.terminate()
         await proc.wait()
+
+
+# --- Windows loader-lock deadlock (CI hang in test_mcp_semantic) -----------
+# Importing fastembed's native libraries on a worker thread while another
+# thread is being started deadlocked on Windows. They must be imported on the
+# main / event-loop thread before any worker thread touches the model.
+
+def test_import_embedding_runtime_loads_the_native_libraries():
+    core.import_embedding_runtime()
+    for name in ("numpy", "onnxruntime", "tokenizers"):
+        assert name in sys.modules, name
+
+
+def test_mcp_imports_the_runtime_before_starting_the_warmup_thread(monkeypatch):
+    from context_layer import server
+
+    events = []
+
+    class RecordingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            events.append("thread started")
+
+    monkeypatch.setenv("CONTEXT_LAYER_LOG_FILE", "-")
+    monkeypatch.setattr(server, "_ensure_surreal", lambda: None)
+    monkeypatch.setattr(server.cl.core, "import_embedding_runtime",
+                        lambda: events.append("runtime imported"))
+    monkeypatch.setattr(server.threading, "Thread", RecordingThread)
+    monkeypatch.setattr(server.mcp, "run", lambda *a, **k: events.append("serving"))
+
+    assert server.main() == 0
+    assert events == ["runtime imported", "thread started", "serving"]
+
+
+@pytest.mark.parametrize("call", ["embed", "ensure_loaded"])
+def test_async_paths_import_the_runtime_on_the_event_loop_thread(monkeypatch, call):
+    imported_on = []
+    monkeypatch.setattr(core, "_embedder", None)
+    monkeypatch.setattr(core, "import_embedding_runtime",
+                        lambda: imported_on.append(threading.get_ident()))
+    monkeypatch.setattr(core, "_embed", lambda text: [0.0])
+    monkeypatch.setattr(core, "_load_embedder", lambda: None)
+
+    coro = core._embed_async("x") if call == "embed" else core._ensure_embedder_loaded()
+    asyncio.run(coro)
+    assert imported_on == [threading.get_ident()]
