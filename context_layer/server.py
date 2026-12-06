@@ -190,6 +190,43 @@ connect to the configured SurrealDB endpoint.
     _apply_schema()  # idempotent; safe on every start
 
 
+DEFAULT_SNIPPET_CHARS = 500
+
+
+def _snippet(text: str, query: str, max_chars: int) -> str:
+    """Return a whitespace-collapsed excerpt of text of about max_chars,
+    centred on the first occurrence of any query term (or the start)."""
+    flat = " ".join(text.split())
+    if len(flat) <= max_chars:
+        return flat
+    lower = flat.lower()
+    hits = [
+        i for term in query.lower().split()
+        if len(term) >= 3 and (i := lower.find(term)) >= 0
+    ]
+    start = max(0, min(hits) - max_chars // 3) if hits else 0
+    start = min(start, len(flat) - max_chars)
+    end = start + max_chars
+    return ("..." if start > 0 else "") + flat[start:end] + ("..." if end < len(flat) else "")
+
+
+def _search_hits(rows, query: str, snippet_chars: int) -> list:
+    """Shrink search rows for MCP output: replace the full transcript with a
+    snippet so a few hits stay well under the client's result-size limit.
+    snippet_chars <= 0 keeps the full raw_content."""
+    if snippet_chars <= 0:
+        return rows
+    out = []
+    for row in rows or []:
+        row = dict(row)
+        raw = row.pop("raw_content", None)
+        if isinstance(raw, str):
+            row["snippet"] = _snippet(raw, query, snippet_chars)
+            row["content_chars"] = len(raw)
+        out.append(row)
+    return out
+
+
 def _safe(v):
     """Convert SurrealDB and Python values to JSON-safe MCP response values."""
     if isinstance(v, RecordID):
@@ -276,14 +313,21 @@ async def resume_handoff(task_slug: str) -> Optional[dict]:
 
 @_tool()
 async def search_handoffs(
-    query: str, task_slug: Optional[str] = None, limit: int = 5
+    query: str, task_slug: Optional[str] = None, limit: int = 5,
+    snippet_chars: int = DEFAULT_SNIPPET_CHARS,
 ) -> list[dict]:
     """
     Full-text search across all saved handoffs. Optionally scope to one
     task_slug. Use this to find a past decision or context on a topic
     without knowing which specific handoff it's recorded in.
+
+    Each hit carries a `snippet` (about snippet_chars long, around the
+    match) and `content_chars` instead of the full transcript. Pass
+    snippet_chars=0 for full raw_content, or use context_for_window /
+    get_context_capsule to load a task's context.
     """
-    return _safe(await cl.search_handoffs(query, task_slug, limit))
+    rows = await cl.search_handoffs(query, task_slug, limit)
+    return _safe(_search_hits(rows, query, snippet_chars))
 
 
 @_tool()
@@ -358,28 +402,38 @@ async def auto_summarize_handoff(
 
 @_tool()
 async def semantic_search_handoffs(
-    query: str, task_slug: Optional[str] = None, limit: int = 5
+    query: str, task_slug: Optional[str] = None, limit: int = 5,
+    snippet_chars: int = DEFAULT_SNIPPET_CHARS,
 ) -> list[dict]:
     """
     Semantic (meaning-based) search across handoff content using local
     embeddings -- finds related context even when the exact words don't
     match. Use this when keyword search misses, or to find conceptually
     similar past work. Runs fully offline, no API key.
+
+    Hits carry a `snippet` instead of the full transcript; pass
+    snippet_chars=0 for full raw_content.
     """
-    return _safe(await cl.semantic_search_handoffs(query, task_slug, limit))
+    rows = await cl.semantic_search_handoffs(query, task_slug, limit)
+    return _safe(_search_hits(rows, query, snippet_chars))
 
 
 @_tool()
 async def hybrid_search_handoffs(
-    query: str, task_slug: Optional[str] = None, limit: int = 5
+    query: str, task_slug: Optional[str] = None, limit: int = 5,
+    snippet_chars: int = DEFAULT_SNIPPET_CHARS,
 ) -> list[dict]:
     """
     Hybrid search: BM25 full-text + vector semantic, fused via reciprocal
     rank fusion (search::rrf). Best default for finding relevant past
     context -- catches exact terms AND paraphrases. Prefer this over
     search_handoffs or semantic_search_handoffs unless you need one mode.
+
+    Hits carry a `snippet` instead of the full transcript; pass
+    snippet_chars=0 for full raw_content.
     """
-    return _safe(await cl.hybrid_search_handoffs(query, task_slug, limit))
+    rows = await cl.hybrid_search_handoffs(query, task_slug, limit)
+    return _safe(_search_hits(rows, query, snippet_chars))
 
 
 @_tool()

@@ -61,3 +61,26 @@ async def test_find_handoffs_by_file_ignores_partial_names():
 
     by_json = await cl.find_handoffs_by_file("settings.json", limit=50)
     assert str(auth["id"]) in {str(h["id"]) for h in by_json}
+
+
+def test_glob_fragments_are_not_files():
+    files, _ = extract_files_refs("names like `agent-openai.py` or `*-generic.py` or *.md")
+    assert files == ["agent-openai.py"]
+
+
+def test_leading_backslash_from_a_path_join_is_dropped():
+    files, _ = extract_files_refs(r'path = CLI_DIR + "\\scripts\\handoff_cli.py"')
+    assert files == [r"scripts\handoff_cli.py"]
+
+
+def test_bare_name_dropped_when_full_path_is_mentioned():
+    files, _ = extract_files_refs(
+        "Edited hook.py, then adapters/codex/hook.py; also notes.md and oauth.py vs auth.py")
+    assert files == ["adapters/codex/hook.py", "notes.md", "oauth.py", "auth.py"]
+
+
+def test_bare_name_takes_full_path_slot_before_the_cap():
+    filler = " ".join(f"dir/f{i}.py" for i in range(60))
+    files, _ = extract_files_refs(f"api_server.py {filler} scripts/api_server.py")
+    assert files[0] == "scripts/api_server.py"
+    assert "api_server.py" not in files and len(files) == 50

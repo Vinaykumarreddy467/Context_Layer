@@ -251,8 +251,10 @@ _FILE_EXT = (
 # extension must end the name (so "settings.json" is not cut to "settings.js").
 # Second alternative: Windows absolute paths (C:\...\file.py) — the
 # lookbehind in the first branch would reject them (segment preceded by \).
+# "*" and "-" in the lookbehind keep glob fragments out ("*-generic.py" must
+# not yield "-generic.py" or "generic.py").
 _FILE_RE = re.compile(
-    r"(?<![\w/\\])(?:[\w./\\-]+\.(?:" + _FILE_EXT + r"))(?![\w-])(?::\d+(?:-\d+)?)?"
+    r"(?<![\w/\\*-])(?:[\w./\\-]+\.(?:" + _FILE_EXT + r"))(?![\w-])(?::\d+(?:-\d+)?)?"
     r"|(?<![A-Za-z])[A-Za-z]:[\\/][\w./\\-]*\.(?:" + _FILE_EXT + r")(?![\w-])(?::\d+(?:-\d+)?)?",
     re.I,
 )
@@ -286,10 +288,24 @@ def extract_files_refs(*texts: str) -> tuple[list[str], list[str]]:
     for m in _FILE_RE.finditer(blob):
         # Collapse JSON-escaped separators: C:\\repo\\a.py -> C:\repo\a.py
         f = re.sub(r"\\{2,}", r"\\", m.group(0).rstrip(_TRAIL))
+        # A leading backslash on a relative path is a join artefact
+        # (CLI_DIR + "\\scripts\\x.py"), not part of the file's name.
+        f = f.lstrip("\\")
         if not re.search(r"[\\/]", f) and f.lower() in _NOT_FILES:
             continue
         if f not in files and _FILE_RE.fullmatch(f):
             files.append(f)
+    # A bare name is replaced by a fuller path to it mentioned anywhere:
+    # "hook.py" adds nothing next to "adapters/codex/hook.py", and
+    # file_matches still finds the handoff by either form. The fuller path
+    # takes the bare name's (earlier) slot so the 50 cap cannot drop it.
+    merged = []
+    for f in files:
+        if not re.search(r"[\\/]", f):
+            f = next((g for g in files if g != f and file_matches(g, f)), f)
+        if f not in merged:
+            merged.append(f)
+    files = merged
     for m in _REF_RE.finditer(blob):
         r = m.group(0)
         if r.partition("-")[0] in _NOT_TICKET_PREFIXES:
